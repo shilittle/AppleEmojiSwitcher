@@ -6,7 +6,10 @@ param(
     [string]$ElevatedAction,
     [string]$RunId,
     [string]$DataRoot,
-    [string]$FontPath
+    [string]$FontPath,
+    [switch]$AllowNoOriginalBackup,
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [object[]]$RemainingArguments
 )
 
 Set-StrictMode -Version 2.0
@@ -16,6 +19,7 @@ $script:AesCliPackageRoot = [IO.Path]::GetFullPath($PSScriptRoot)
 $script:AesCliScriptPath = [IO.Path]::GetFullPath($MyInvocation.MyCommand.Definition)
 $script:AesCliDataRoot = $null
 $script:AesCliLogPath = $null
+$script:AesCliAllowNoOriginalBackup = [bool]$AllowNoOriginalBackup
 
 $commonPath = Join-Path $script:AesCliPackageRoot 'lib\Common.ps1'
 if (Test-Path -LiteralPath $commonPath -PathType Leaf) {
@@ -167,7 +171,7 @@ function Get-AesCliStateExitCode {
     param($State)
     if (Test-AesCliPendingState -State $State) { return 3010 }
     $status = [string](Get-AesCliValue -InputObject $State -Name 'Status')
-    if ($status -match '(?i)failed|denied|unsupported|error|drift|corrupt|interrupted|notapplied') { return 1 }
+    if ($status -match '(?i)failed|denied|unsupported|error|drift|corrupt|interrupted|notapplied|confirmationrequired') { return 1 }
     return 0
 }
 
@@ -184,14 +188,44 @@ function Get-AesCliStateLabel {
         '^NoPendingOperation$' { return '没有待重启操作' }
         '^Unsupported$' { return '系统不受支持' }
         '^ExternalDrift$' { return '检测到外部字体改动' }
+        '^(NoTrustedOriginalBackup|BackupSkipped)$' { return '没有可信的原始字体备份' }
+        '^(BackupCorrupt|MissingOriginalBackup)$' { return '原始字体备份不可用' }
+        '^ConfirmationRequired$' { return '需要确认后才能继续' }
         default { return $status }
     }
+}
+
+function Test-AesCliBackupValid {
+    param($State)
+
+    # BackupExists only says that bytes or metadata are present.  Restore and
+    # the no-backup install policy must use the independently verified flag.
+    return [bool](Get-AesCliValue -InputObject $State -Name 'BackupValid' $false)
+}
+
+function Get-AesCliNoBackupWarning {
+    param($State)
+
+    $status = [string](Get-AesCliValue -InputObject $State -Name 'Status' '')
+    if ($status -in @('Original', 'OriginalWithBackup')) {
+        return '当前尚无有效原始备份。安装时会先尝试创建可信的 Windows 原始字体备份；如果仍无法创建，将跳过原始字体备份继续替换。继续后可能无法通过本程序恢复到 Windows 原始字体。'
+    }
+    return '当前系统 Emoji 字体已被修改或无法确认原始状态，将跳过原始字体备份。继续后可能无法通过本程序恢复到 Windows 原始字体。'
+}
+
+function Get-AesCliBackupDisplay {
+    param($State)
+
+    if (Test-AesCliBackupValid -State $State) { return '存在且已验证，可用于恢复' }
+    if ([bool](Get-AesCliValue -InputObject $State -Name 'BackupExists' $false)) { return '资料存在但未通过验证，不可用于恢复' }
+    return '不存在，无法由本程序恢复原生字体'
 }
 
 function Get-AesCliExternalDriftDetails {
     param($State)
 
-    if ([string](Get-AesCliValue -InputObject $State -Name 'Status' '') -ne 'ExternalDrift') {
+    $status = [string](Get-AesCliValue -InputObject $State -Name 'Status' '')
+    if ($status -notin @('ExternalDrift', 'NoTrustedOriginalBackup', 'BackupSkipped', 'BackupCorrupt', 'MissingOriginalBackup')) {
         return ''
     }
     $lines = New-Object 'System.Collections.Generic.List[string]'
@@ -215,7 +249,11 @@ function Get-AesCliExternalDriftDetails {
     if (-not [string]::IsNullOrWhiteSpace($reason)) {
         $lines.Add(('原因：{0}' -f $reason))
     }
-    $lines.Add('请勿删除原始备份；如遇 Windows 更新或其他工具修改，请提供以上诊断输出。')
+    if (Test-AesCliBackupValid -State $State) {
+        $lines.Add('原始备份已验证；请勿删除原始备份。如遇 Windows 更新或其他工具修改，请保留以上诊断输出。')
+    } else {
+        $lines.Add('没有有效的原始字体备份；恢复原生字体前必须先取得可信备份。请确认后才可继续替换。')
+    }
     return ($lines -join [Environment]::NewLine)
 }
 
@@ -227,11 +265,17 @@ function Show-AesCliState {
     }
     $system = '{0}，Build {1}，{2}' -f (Get-AesCliValue $State 'WindowsVersion' 'Windows'), (Get-AesCliValue $State 'Build' '?'), (Get-AesCliValue $State 'Architecture' '?')
     $mode = [string](Get-AesCliValue $State 'InstallationMode' 'Unknown')
-    $backup = if ([bool](Get-AesCliValue $State 'BackupExists' $false)) { '资料存在' } else { '尚无备份' }
     Write-Host ('系统：{0}' -f $system)
     Write-Host ('状态：{0}' -f (Get-AesCliStateLabel -State $State))
     Write-Host ('安装模式：{0}' -f $mode)
-    Write-Host ('备份：{0}' -f $backup)
+    Write-Host ('备份：{0}' -f (Get-AesCliBackupDisplay -State $State))
+    $backupStatus = [string](Get-AesCliValue $State 'BackupStatus' '')
+    if (-not [string]::IsNullOrWhiteSpace($backupStatus)) { Write-Host ('备份状态：{0}' -f $backupStatus) }
+    $backupReason = [string](Get-AesCliValue $State 'BackupReason' '')
+    if (-not [string]::IsNullOrWhiteSpace($backupReason)) { Write-Host ('备份说明：{0}' -f $backupReason) }
+    if (-not (Test-AesCliBackupValid -State $State)) {
+        Write-Host ('警告：{0}' -f (Get-AesCliNoBackupWarning -State $State)) -ForegroundColor Yellow
+    }
     $reason = [string](Get-AesCliValue $State 'Reason' '')
     if (-not [string]::IsNullOrWhiteSpace($reason)) { Write-Host ('说明：{0}' -f $reason) }
     $diagnostics = Get-AesCliExternalDriftDetails -State $State
@@ -258,11 +302,22 @@ function Get-AesCliInstallDecision {
         return @{ Kind = 'AlreadyPending'; Message = '当前已有本工具待重启操作。请先重启，或先取消后恢复原生字体并重启，再切换模式；不会下载或重复排队。' }
     }
     if ($status -eq 'Installed') {
-        if ($mode -eq 'Pinned') { return @{ Kind = 'AlreadyInstalled'; Message = '极简苹果字体已经安装；不会重复下载或排队。' } }
+        if ($mode -eq 'Pinned') {
+            if (Test-AesCliBackupValid -State $State) { return @{ Kind = 'AlreadyInstalled'; Message = '极简苹果字体已经安装；不会重复下载或排队。' } }
+            return @{ Kind = 'AlreadyInstalled'; Message = '极简苹果字体已经安装；但没有有效的 Windows 原始字体备份，无法由本程序恢复原生字体，不会重复下载或排队。' }
+        }
+        if (-not (Test-AesCliBackupValid -State $State)) { return @{ Kind = 'AlreadyInstalled'; Message = '当前已安装完整模式字体，但没有有效的 Windows 原始字体备份，无法由本程序恢复原生字体；不会重复下载或排队。' } }
         return @{ Kind = 'AlreadyInstalled'; Message = '当前已安装完整模式字体。请先执行 restore 并重启，再安装极简模式；不会下载或重复排队。' }
     }
-    if ($status -in @('Original', 'OriginalWithBackup', 'Cancelled', 'NoPendingOperation')) {
-        return @{ Kind = 'Eligible'; Message = '' }
+    if ($status -in @('Original', 'OriginalWithBackup', 'Cancelled', 'NoPendingOperation', 'ExternalDrift', 'NoTrustedOriginalBackup', 'BackupSkipped', 'BackupCorrupt', 'MissingOriginalBackup')) {
+        $backupValid = Test-AesCliBackupValid -State $State
+        $warning = ''
+        if (-not $backupValid) {
+            $warning = Get-AesCliNoBackupWarning -State $State
+        } elseif ($status -eq 'ExternalDrift') {
+            $warning = '当前系统 Emoji 字体存在外部改动。继续将替换当前字体，并保留已有的有效 Windows 原始备份。'
+        }
+        return @{ Kind = 'Eligible'; Message = ''; Warning = $warning; NeedsConfirmation = (-not $backupValid); BackupValid = $backupValid }
     }
     return @{ Kind = 'Blocked'; Message = ('当前状态“{0}”不适合安排替换：{1}' -f $status, [string](Get-AesCliValue $State 'Reason' '请先处理状态后再试。')) }
 }
@@ -289,9 +344,12 @@ function Get-AesCliMutationFailure {
     param($CoreResult)
     foreach ($item in @($CoreResult)) {
         $status = [string](Get-AesCliValue $item 'Status' '')
-        if ($status -match '(?i)failed|denied|unsupported|error|drift|corrupt|interrupted') {
+        if ($status -match '(?i)failed|denied|unsupported|error|drift|corrupt|interrupted|confirmationrequired') {
             $reason = [string](Get-AesCliValue $item 'Reason' '')
             if ([string]::IsNullOrWhiteSpace($reason)) { $reason = '系统事务返回失败状态。' }
+            if ($status -match '(?i)confirmationrequired') {
+                return ($reason + ' 未执行系统字体替换；请在交互式 CLI 中确认，或显式使用 --allow-no-original-backup。')
+            }
             return $reason
         }
     }
@@ -306,7 +364,7 @@ function Get-AesCliMutationMessage {
         return '待重启操作仍存在；重启后再验证。'
     }
     $status = [string](Get-AesCliValue $State 'Status' '')
-    if ($Action -eq 'Cancel' -and $status -in @('Cancelled', 'NoPendingOperation', 'Original', 'OriginalWithBackup')) { return '本工具的待重启操作已取消，或当前没有可取消的操作。' }
+    if ($Action -eq 'Cancel' -and $status -in @('Cancelled', 'NoPendingOperation', 'Original', 'OriginalWithBackup', 'NoTrustedOriginalBackup', 'BackupSkipped', 'BackupCorrupt', 'MissingOriginalBackup', 'ExternalDrift')) { return '本工具的待重启操作已取消，或当前没有可取消的操作。' }
     if ($Action -eq 'Restore' -and $status -match '(?i)^original') { return '原生字体状态已确认。' }
     if ($Action -eq 'Install' -and $status -eq 'Installed') { return '极简苹果字体状态已确认。' }
     return ('系统事务完成，当前状态：{0}。' -f (Get-AesCliStateLabel -State $State))
@@ -315,7 +373,8 @@ function Get-AesCliMutationMessage {
 function Invoke-AesCliMutationCore {
     param(
         [Parameter(Mandatory = $true)][ValidateSet('Install', 'Restore', 'Cancel')][string]$Action,
-        [string]$FontPath
+        [string]$FontPath,
+        [switch]$AllowNoOriginalBackup
     )
     if (-not (Test-AesCliAdministrator)) { throw '系统变更必须在管理员进程中执行。' }
     Import-AesCliTransaction
@@ -323,7 +382,7 @@ function Invoke-AesCliMutationCore {
     switch ($Action) {
         'Install' {
             if ([string]::IsNullOrWhiteSpace($FontPath)) { throw '极简安装缺少已校验的固定苹果字体。' }
-            $coreResult = @(Install-AesFont -FontPath $FontPath -PinnedApple)
+            $coreResult = @(Install-AesFont -FontPath $FontPath -PinnedApple -AllowNoOriginalBackup:$AllowNoOriginalBackup)
         }
         'Restore' { $coreResult = @(Restore-AesFont) }
         'Cancel' { $coreResult = @(Undo-AesPendingOperation) }
@@ -333,7 +392,11 @@ function Invoke-AesCliMutationCore {
     if (-not [string]::IsNullOrWhiteSpace($failure)) {
         return @{ ExitCode = 1; Message = $failure; State = $state }
     }
-    $exitCode = Get-AesCliStateExitCode -State $state
+    # A successful cancel is an operation result.  The post-cancel idle state
+    # may still carry a diagnostic such as ExternalDrift; that warning must not
+    # turn an otherwise completed cancellation into a false transaction
+    # failure.  Actual core failures were handled above.
+    $exitCode = if ($Action -eq 'Cancel') { 0 } else { Get-AesCliStateExitCode -State $state }
     return @{ ExitCode = $exitCode; Message = (Get-AesCliMutationMessage -Action $Action -State $state); State = $state }
 }
 
@@ -417,7 +480,8 @@ function Get-AesCliElevationArguments {
         [Parameter(Mandatory = $true)][string]$Action,
         [Parameter(Mandatory = $true)][string]$Id,
         [Parameter(Mandatory = $true)][string]$Root,
-        [string]$FontPath
+        [string]$FontPath,
+        [switch]$AllowNoOriginalBackup
     )
     $values = New-Object System.Collections.Generic.List[string]
     foreach ($value in @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script:AesCliScriptPath, '-Command', 'Elevated', '-ElevatedAction', $Action, '-RunId', $Id, '-DataRoot', $Root)) { $values.Add([string]$value) }
@@ -426,6 +490,7 @@ function Get-AesCliElevationArguments {
         $values.Add('-FontPath')
         $values.Add($FontPath)
     }
+    if ($AllowNoOriginalBackup) { $values.Add('-AllowNoOriginalBackup') }
     return @($values.ToArray())
 }
 
@@ -434,13 +499,17 @@ function Get-AesCliUacDeniedResult {
 }
 
 function Start-AesCliElevatedMutation {
-    param([Parameter(Mandatory = $true)][ValidateSet('Install', 'Restore', 'Cancel')][string]$Action, [string]$FontPath)
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet('Install', 'Restore', 'Cancel')][string]$Action,
+        [string]$FontPath,
+        [switch]$AllowNoOriginalBackup
+    )
     Initialize-AesCliDirectories
     $id = [guid]::NewGuid().ToString('N')
     $resultPath = Get-AesCliResultPath -Root $script:AesCliDataRoot -Id $id
     if (Test-Path -LiteralPath $resultPath -PathType Leaf) { Remove-Item -LiteralPath $resultPath -Force -ErrorAction Stop }
     $powershell = Get-AesPowerShellPath
-    $arguments = Get-AesCliElevationArguments -Action $Action -Id $id -Root $script:AesCliDataRoot -FontPath $FontPath
+    $arguments = Get-AesCliElevationArguments -Action $Action -Id $id -Root $script:AesCliDataRoot -FontPath $FontPath -AllowNoOriginalBackup:$AllowNoOriginalBackup
     $argumentText = (($arguments | ForEach-Object { ConvertTo-AesCommandLineArgument -Value $_ }) -join ' ')
     $info = New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName = $powershell
@@ -472,7 +541,8 @@ function Invoke-AesCliElevatedEntry {
         [Parameter(Mandatory = $true)][ValidateSet('Install', 'Restore', 'Cancel')][string]$Action,
         [Parameter(Mandatory = $true)][string]$Id,
         [Parameter(Mandatory = $true)][string]$RequestedRoot,
-        [string]$FontPath
+        [string]$FontPath,
+        [switch]$AllowNoOriginalBackup
     )
     $root = Assert-AesCliChildDataRoot -RequestedRoot $RequestedRoot
     if (-not (Test-AesCliRunId $Id)) { throw '管理员子进程请求编号无效。' }
@@ -482,7 +552,7 @@ function Invoke-AesCliElevatedEntry {
     $outcome = $null
     try {
         Write-AesCliLog -Message ('管理员子进程开始：' + $Action)
-        $outcome = Invoke-AesCliMutationCore -Action $Action -FontPath $FontPath
+        $outcome = Invoke-AesCliMutationCore -Action $Action -FontPath $FontPath -AllowNoOriginalBackup:$AllowNoOriginalBackup
     }
     catch {
         $outcome = @{ ExitCode = 1; Message = $_.Exception.Message; State = $null }
@@ -495,15 +565,39 @@ function Invoke-AesCliElevatedEntry {
 }
 
 function Invoke-AesCliMutation {
-    param([Parameter(Mandatory = $true)][ValidateSet('Install', 'Restore', 'Cancel')][string]$Action, [string]$FontPath)
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet('Install', 'Restore', 'Cancel')][string]$Action,
+        [string]$FontPath,
+        [switch]$AllowNoOriginalBackup
+    )
     if (Test-AesCliAdministrator) {
-        return (Invoke-AesCliMutationCore -Action $Action -FontPath $FontPath)
+        return (Invoke-AesCliMutationCore -Action $Action -FontPath $FontPath -AllowNoOriginalBackup:$AllowNoOriginalBackup)
     }
     Write-AesCliInfo '等待系统变更所需的管理员授权。'
-    return (Start-AesCliElevatedMutation -Action $Action -FontPath $FontPath)
+    return (Start-AesCliElevatedMutation -Action $Action -FontPath $FontPath -AllowNoOriginalBackup:$AllowNoOriginalBackup)
+}
+
+function Read-AesCliNoBackupConsent {
+    param(
+        [Parameter(Mandatory = $true)]$State,
+        [string]$Warning
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Warning)) { $Warning = Get-AesCliNoBackupWarning -State $State }
+    Write-AesCliWarning $Warning
+    Write-AesCliWarning '如果可信原始备份创建失败，本次替换可能无法由本程序自动恢复原生字体。输入 Y/是/确认 才会继续；其他输入均取消。'
+    if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) {
+        Write-AesCliError '当前输入或输出已重定向，无法取得安全的交互式确认；未修改系统字体。请显式使用 --allow-no-original-backup 表示非交互同意。'
+        return $false
+    }
+    $answer = [Console]::In.ReadLine()
+    if ($null -eq $answer) { return $false }
+    return ($answer.Trim() -match '^(?i:y|yes|是|确认|继续)$')
 }
 
 function Invoke-AesCliInstall {
+    param([switch]$AllowNoOriginalBackup)
+
     $state = Get-AesCliSystemState
     Show-AesCliState -State $state
     Assert-AesCliSupportedState -State $state
@@ -512,6 +606,20 @@ function Invoke-AesCliInstall {
         'AlreadyPending' { Write-AesCliInfo $decision.Message; return 3010 }
         'AlreadyInstalled' { Write-AesCliInfo $decision.Message; return 0 }
         'Blocked' { Write-AesCliError $decision.Message; return 1 }
+    }
+    $backupConsent = [bool]$AllowNoOriginalBackup
+    if ([bool](Get-AesCliValue $decision 'NeedsConfirmation' $false)) {
+        if (-not $backupConsent) {
+            $backupConsent = Read-AesCliNoBackupConsent -State $state -Warning ([string](Get-AesCliValue $decision 'Warning' ''))
+            if (-not $backupConsent) {
+                Write-AesCliInfo '已取消安装；没有下载资源，也没有修改系统字体。'
+                return 1223
+            }
+        } else {
+            Write-AesCliWarning ([string]$decision.Warning)
+        }
+    } elseif (-not [string]::IsNullOrWhiteSpace([string](Get-AesCliValue $decision 'Warning' ''))) {
+        Write-AesCliWarning ([string]$decision.Warning)
     }
     Write-AesCliInfo '准备固定版本的苹果原版字体（约 245 MiB）；不会下载 Python、Unicode 数据或渲染组件。'
     $cacheRoot = [IO.Path]::GetFullPath((Join-Path (Get-AesLocalAppDataRoot) 'AppleEmojiSwitcher\cache'))
@@ -522,13 +630,20 @@ function Invoke-AesCliInstall {
     }.GetNewClosure()
     $resources = Initialize-AesFontResource -PackageRoot $script:AesCliPackageRoot -CacheRoot $cacheRoot -Progress $progress
     $fontPath = Assert-AesCliPinnedFont -FontPath ([string](Get-AesCliValue $resources 'AppleFont')) -PinnedSpec (Get-AesPinnedFontSpec -PackageRoot $script:AesCliPackageRoot)
-    $outcome = Invoke-AesCliMutation -Action 'Install' -FontPath $fontPath
+    $outcome = Invoke-AesCliMutation -Action 'Install' -FontPath $fontPath -AllowNoOriginalBackup:$backupConsent
     $message = [string](Get-AesCliValue $outcome 'Message' '')
     if ([int](Get-AesCliValue $outcome 'ExitCode' 1) -eq 1) { Write-AesCliError $message } else { Write-AesCliInfo $message }
     return [int](Get-AesCliValue $outcome 'ExitCode' 1)
 }
 
 function Invoke-AesCliRestore {
+    $state = Get-AesCliSystemState
+    Show-AesCliState -State $state
+    Assert-AesCliSupportedState -State $state
+    if (-not (Test-AesCliBackupValid -State $state)) {
+        Write-AesCliError '没有有效的 Windows 原始字体备份，无法由本程序恢复原生字体。请先取得可信备份；本次未修改系统字体。'
+        return 1
+    }
     $outcome = Invoke-AesCliMutation -Action 'Restore'
     $message = [string](Get-AesCliValue $outcome 'Message' '')
     if ([int](Get-AesCliValue $outcome 'ExitCode' 1) -eq 1) { Write-AesCliError $message } else { Write-AesCliInfo $message }
@@ -551,10 +666,20 @@ function Invoke-AesCliStatus {
 function Get-AesCliVerifyMessage {
     param($Verification, $State)
     if (Test-AesCliPendingState -State $State) { return '当前有待重启操作；重启后才能确认最终字体文件。' }
-    if ([string](Get-AesCliValue -InputObject $State -Name 'Status' '') -eq 'ExternalDrift') {
-        return '检测到外部字体改动；verify 只读核验文件、备份和权限，不会修改状态。请保留原始备份并提供诊断输出。'
+    $status = [string](Get-AesCliValue -InputObject $State -Name 'Status' '')
+    if ($status -eq 'ExternalDrift') {
+        if (Test-AesCliBackupValid -State $State) {
+            return '检测到外部字体改动，但原始备份有效；verify 只读核验文件、备份和权限，不会修改状态。请保留诊断输出。'
+        }
+        return '检测到外部字体改动且没有有效原始备份；verify 只读核验文件、备份和权限，不会修改状态。继续替换前需要明确确认，且本程序无法保证恢复 Windows 原始字体。'
     }
-    if ([bool](Get-AesCliValue $Verification 'VerificationPassed' $false)) { return '文件、备份与权限状态校验通过；CLI 未执行实际表情绘制验收。' }
+    if ($status -in @('NoTrustedOriginalBackup', 'BackupSkipped', 'BackupCorrupt', 'MissingOriginalBackup')) {
+        return '当前没有可用于恢复的可信原始字体备份；verify 只读核验文件、备份和权限，不会修改状态。替换前需要明确确认。'
+    }
+    if ([bool](Get-AesCliValue $Verification 'VerificationPassed' $false)) {
+        if (-not (Test-AesCliBackupValid -State $State)) { return '文件与权限状态校验通过，但没有有效的 Windows 原始字体备份，无法由本程序恢复原生字体；CLI 未执行实际表情绘制验收。' }
+        return '文件、备份与权限状态校验通过；CLI 未执行实际表情绘制验收。'
+    }
     $reason = [string](Get-AesCliValue $Verification 'VerificationReason' '')
     if ([string]::IsNullOrWhiteSpace($reason)) { $reason = '校验模块未确认当前字体状态。' }
     return ('文件、备份或权限状态校验未通过：{0}。CLI 未执行实际表情绘制验收。' -f $reason)
@@ -577,11 +702,14 @@ function Invoke-AesCliVerify {
 function Show-AesCliHelp {
     Write-Host 'AppleEmojiSwitcher 极简 CLI'
     Write-Host '  aes.cmd install  下载固定苹果字体并安排重启替换'
+    Write-Host '  aes.cmd install --allow-no-original-backup  非交互明确同意无可信原始备份时继续替换'
     Write-Host '  aes.cmd restore  安排恢复原生字体'
     Write-Host '  aes.cmd cancel   取消本工具待重启操作'
     Write-Host '  aes.cmd status   查看系统、模式、备份和待重启状态'
     Write-Host '  aes.cmd verify   核验文件、备份及权限（不检查实际绘制）'
     Write-Host '  aes.cmd help     显示本帮助'
+    Write-Host '没有可信原始备份时，install 会先显示警告并要求交互确认；重定向输入不会被当作确认。'
+    Write-Host '只有 install 可使用 --allow-no-original-backup；它不会伪造或覆盖原始备份。'
     Write-Host '无参数时显示中文数字菜单。系统修改会请求管理员权限，工具不会自动重启。'
 }
 
@@ -629,13 +757,16 @@ function Resolve-AesCliCommand {
 }
 
 function Invoke-AesCliCommand {
-    param([AllowNull()][string]$RequestedCommand)
+    param(
+        [AllowNull()][string]$RequestedCommand,
+        [switch]$AllowNoOriginalBackup
+    )
     $commandName = Resolve-AesCliCommand -Value $RequestedCommand
     if ($null -eq $commandName) { Write-AesCliError ('未知命令：{0}。使用 aes.cmd help 查看帮助。' -f $RequestedCommand); return 1 }
     if ($commandName -eq 'Menu') { return (Invoke-AesCliMenu) }
     if ($commandName -eq 'Help') { Show-AesCliHelp; return 0 }
     switch ($commandName) {
-        'Install' { return (Invoke-AesCliInstall) }
+        'Install' { return (Invoke-AesCliInstall -AllowNoOriginalBackup:$AllowNoOriginalBackup) }
         'Restore' { return (Invoke-AesCliRestore) }
         'Cancel' { return (Invoke-AesCliCancel) }
         'Status' { return (Invoke-AesCliStatus) }
@@ -653,19 +784,46 @@ function Initialize-AesCliRuntime {
     Initialize-AesPowerShellModules
 }
 
+function Resolve-AesCliOptions {
+    param(
+        [AllowNull()][object[]]$Arguments,
+        [AllowNull()][string]$Command = 'Menu'
+    )
+
+    $allow = $false
+    foreach ($raw in @($Arguments)) {
+        if ($null -eq $raw -or [string]::IsNullOrWhiteSpace([string]$raw)) { continue }
+        $value = ([string]$raw).Trim()
+        if ($value -match '^(?i)--allow-no-original-backup$') {
+            $allow = $true
+            continue
+        }
+        throw ('未知或不支持的 CLI 选项：{0}' -f $value)
+    }
+    if ($allow -and ([string]$Command).ToLowerInvariant() -notin @('install', 'elevated')) {
+        throw '--allow-no-original-backup 只能与 install 一起使用。'
+    }
+    return @{ AllowNoOriginalBackup = $allow }
+}
+
 if ($MyInvocation.InvocationName -ne '.') {
     $exitCode = 1
     try {
+        $cliOptions = Resolve-AesCliOptions -Arguments $RemainingArguments -Command $Command
+        if ($AllowNoOriginalBackup -and ([string]$Command).ToLowerInvariant() -notin @('install', 'elevated')) {
+            throw '-AllowNoOriginalBackup 只能与 install 一起使用。'
+        }
+        $script:AesCliAllowNoOriginalBackup = [bool]$AllowNoOriginalBackup -or [bool]$cliOptions.AllowNoOriginalBackup
         Initialize-AesCliRuntime
         if ($Command -eq 'Elevated') {
-            $exitCode = Invoke-AesCliElevatedEntry -Action $ElevatedAction -Id $RunId -RequestedRoot $DataRoot -FontPath $FontPath
+            $exitCode = Invoke-AesCliElevatedEntry -Action $ElevatedAction -Id $RunId -RequestedRoot $DataRoot -FontPath $FontPath -AllowNoOriginalBackup:$script:AesCliAllowNoOriginalBackup
         }
         else {
             $script:AesCliDataRoot = Get-AesCliDataRoot
             Initialize-AesCliDirectories
             $script:AesCliLogPath = Get-AesCliLogPath -Action $Command
             Write-AesCliLog -Message ('开始 CLI 操作：' + $Command)
-            $exitCode = Invoke-AesCliCommand -RequestedCommand $Command
+            $exitCode = Invoke-AesCliCommand -RequestedCommand $Command -AllowNoOriginalBackup:$script:AesCliAllowNoOriginalBackup
         }
     }
     catch {

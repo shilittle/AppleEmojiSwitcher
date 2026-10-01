@@ -40,6 +40,17 @@ function Assert-FinalizerTrustedPath([string]$Path) {
     }
 }
 
+function Assert-FinalizerAnchorPath([string]$Path, [string]$Parent) {
+    # The anchor is a hard link to the pre-replacement inode and intentionally
+    # retains that inode's ACL.  In no-backup recovery that ACL can be unusual,
+    # so trust its protected parent and exact owned name rather than blessing
+    # the anchor's inherited owner/DACL.  The root and anchor directory have
+    # already passed Assert-FinalizerTrustedPath above.
+    if (-not (Test-ChildPath $Path $Parent) -or (Split-Path -Leaf $Path) -notmatch '^old-inode-[a-f0-9]{32}\.ttf$') { throw 'Finalizer anchor path is unsafe.' }
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Finalizer refused a reparse-point anchor: $Path" }
+}
+
 function Write-FinalizerJson([string]$Path, $Value) {
     if (-not (Test-ChildPath $Path $Root)) { throw 'Finalizer refused an output outside its root.' }
     $tmp = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
@@ -84,16 +95,24 @@ try {
     $target = [string]$journal.targetPath
     $source = [string]$journal.finalizerNativeSource
     if (-not (Test-ChildPath $anchor $Root) -or -not (Test-ChildPath $source $Root) -or -not (Test-Path -LiteralPath $anchor -PathType Leaf)) { throw 'Finalizer anchor or helper source is unsafe/missing.' }
-    Assert-FinalizerTrustedPath $anchor; Assert-FinalizerTrustedPath $source
+    Assert-FinalizerAnchorPath $anchor (Join-Path $Root 'anchor'); Assert-FinalizerTrustedPath $source
     $expectedTarget = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)) 'Fonts\seguiemj.ttf'
     if (-not $target.Equals($expectedTarget, [StringComparison]::OrdinalIgnoreCase)) { throw 'Finalizer target is not seguiemj.ttf.' }
     if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant() -ne ([string]$journal.finalizerNativeHash).ToLowerInvariant()) { throw 'Finalizer native helper hash mismatch.' }
     Add-Type -TypeDefinition ([System.IO.File]::ReadAllText($source)) -Language CSharp -ErrorAction Stop
     $actual = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+    # No-backup and external-drift installs retain the descriptor of the live
+    # target separately from any historical original-backup metadata.
+    $transactionSddl = [string]$journal.transactionSddl
+    if ([string]::IsNullOrWhiteSpace($transactionSddl)) { $transactionSddl = [string]$journal.originalSddl }
+    if ([string]::IsNullOrWhiteSpace($transactionSddl)) { throw 'Finalizer journal does not contain the captured target security descriptor.' }
+    $outputSddl = [string]$journal.outputSddl
+    if ([string]::IsNullOrWhiteSpace($outputSddl)) { $outputSddl = $transactionSddl }
+    if ([string]::IsNullOrWhiteSpace($outputSddl)) { throw 'Finalizer journal does not contain the replacement target security descriptor.' }
     # Restore the old inode first even when Session Manager did not apply the
     # move.  With a hard-linked original this also removes the temporary SYSTEM
     # Delete ACE from its WinSxS aliases and from target when it stayed in place.
-    [AppleEmojiSwitcher.NativeTransaction]::SetFileSecuritySddl($anchor, [string]$journal.originalSddl)
+    [AppleEmojiSwitcher.NativeTransaction]::SetFileSecuritySddl($anchor, $transactionSddl)
     $statePath = Join-Path $Root 'state.json'
     if (Test-Path -LiteralPath $statePath -PathType Leaf) { Assert-FinalizerTrustedPath $statePath }
     $prior = if (Test-Path -LiteralPath $statePath) { Get-Content -Raw -LiteralPath $statePath | ConvertFrom-Json } else { [pscustomobject]@{} }
@@ -101,13 +120,14 @@ try {
     if (-not $pendingOutputHash) { $pendingOutputHash = [string]$journal.outputHash }
     if ($pendingOutputHash -notmatch '^[a-fA-F0-9]{64}$') { throw 'Finalizer journal does not contain a valid pending output hash.' }
     $applied = $actual -eq $pendingOutputHash.ToLowerInvariant()
-    if ($applied) { [AppleEmojiSwitcher.NativeTransaction]::SetFileSecuritySddl($target, [string]$journal.originalSddl) }
+    if ($applied) { [AppleEmojiSwitcher.NativeTransaction]::SetFileSecuritySddl($target, $outputSddl) }
     $priorMode = Get-FinalizerInstallationMode $prior ([string]$prior.installedOutputHash)
     $journalMode = Get-FinalizerInstallationMode $journal $pendingOutputHash
     $operation = [string]$journal.operation
     $installationMode = if (-not $applied -and $operation -eq 'Restore') { $priorMode } elseif (-not $applied) { 'Original' } elseif ($operation -eq 'Restore') { 'Original' } else { $journalMode }
     $installedOutputHash = if ($applied -and $operation -ne 'Restore') { $pendingOutputHash } elseif (-not $applied -and $operation -eq 'Restore') { [string]$prior.installedOutputHash } else { $null }
-    $state = @{ schemaVersion = 1; status = if (-not $applied) { 'NotApplied' } elseif ($operation -eq 'Restore') { 'Original' } else { 'Installed' }; installedOutputHash = $installedOutputHash; pendingOutputHash = $null; pendingOperation = $null; installationMode = $installationMode; pendingInstallationMode = $null; operationId = $OperationId; finalizedUtc = [DateTime]::UtcNow.ToString('o'); renderVerificationPending = ($applied -and $operation -ne 'Restore' -and $installationMode -eq 'Built'); reason = if ($applied) { '' } else { 'The queued boot-time move was not applied; original inode security was restored.' } }
+    $stateOutputSddl = if (-not $applied -and $operation -eq 'Restore') { $transactionSddl } else { $outputSddl }
+    $state = @{ schemaVersion = 1; status = if (-not $applied) { 'NotApplied' } elseif ($operation -eq 'Restore') { 'Original' } else { 'Installed' }; installedOutputHash = $installedOutputHash; pendingOutputHash = $null; pendingOperation = $null; installationMode = $installationMode; pendingInstallationMode = $null; backupStatus = [string]$journal.backupStatus; backupReason = [string]$journal.backupReason; transactionSddl = $transactionSddl; outputSddl = $stateOutputSddl; operationId = $OperationId; finalizedUtc = [DateTime]::UtcNow.ToString('o'); renderVerificationPending = ($applied -and $operation -ne 'Restore' -and $installationMode -eq 'Built'); reason = if ($applied) { '' } else { 'The queued boot-time move was not applied; original inode security was restored.' } }
     Write-FinalizerJson $statePath $state
     [AppleEmojiSwitcher.NativeTransaction]::ProtectTransactionFile($statePath)
     schtasks.exe /Delete /TN $TaskName /F | Out-Null

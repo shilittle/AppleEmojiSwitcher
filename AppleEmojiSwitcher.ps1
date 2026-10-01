@@ -8,7 +8,9 @@ param(
     [string]$ReportPath,
     [string]$CoveragePath,
     [string]$PreparedFontPath,
-    [switch]$MutationOnly
+    [switch]$MutationOnly,
+    [switch]$AllowNoOriginalBackup,
+    [switch]$PinnedApple
 )
 
 Set-StrictMode -Version 2.0
@@ -117,7 +119,7 @@ function Get-AesStateSummary {
         return $null
     }
     $summary = [ordered]@{}
-    foreach ($name in @('Supported', 'Reason', 'WindowsVersion', 'Build', 'Architecture', 'IsElevated', 'Status', 'InstallationMode', 'CurrentFont', 'CurrentHash', 'OriginalFont', 'BackupExists', 'BackupPath', 'OriginalHash', 'RecordedOutputHash', 'FontRegistryValue', 'FontOwner', 'DiagnosticCode', 'SourceVersion', 'RenderVerificationPending', 'RestartRequired')) {
+    foreach ($name in @('Supported', 'Reason', 'WindowsVersion', 'Build', 'Architecture', 'IsElevated', 'Status', 'InstallationMode', 'CurrentFont', 'CurrentHash', 'OriginalFont', 'BackupExists', 'BackupValid', 'BackupStatus', 'BackupReason', 'BackupPath', 'OriginalHash', 'RecordedOutputHash', 'FontRegistryValue', 'FontOwner', 'DiagnosticCode', 'SourceVersion', 'RenderVerificationPending', 'RestartRequired')) {
         $summary[$name] = Get-AesProperty -InputObject $State -Name $name
     }
     return $summary
@@ -239,20 +241,58 @@ function Get-AesCurrentFontLabel {
     param($State)
     $status = [string](Get-AesStateValue -State $State -Name 'Status')
     if ($status -eq 'ExternalDrift') { return '检测到外部字体改动' }
+    if ($status -in @('NoTrustedOriginalBackup','BackupSkipped','BackupCorrupt','MissingOriginalBackup')) { return '当前字体原始状态无法确认' }
+    if ($status -eq 'PendingInstall') {
+        if ([string](Get-AesStateValue $State 'CurrentHash') -eq [string](Get-AesStateValue $State 'OriginalHash') -and [string](Get-AesStateValue $State 'OriginalHash')) { return 'Segoe UI Emoji（Windows 原生）' }
+        return '替换前字体（待重启）'
+    }
     if ($status -in @('Installed','PendingRestore')) {
         if ([string](Get-AesStateValue -State $State -Name 'InstallationMode') -eq 'Pinned') { return '苹果 Emoji（极简原版）' }
         return '苹果 Emoji + 原生补齐'
     }
-    if ($status -in @('Original','OriginalWithBackup','PendingInstall')) { return 'Segoe UI Emoji（Windows 原生）' }
+    if ($status -in @('Original','OriginalWithBackup')) { return 'Segoe UI Emoji（Windows 原生）' }
     $path = [string](Get-AesStateValue -State $State -Name 'CurrentFont')
     if ([string]::IsNullOrWhiteSpace($path)) { return '未读取' }
     return $path
 }
 
+function Get-AesUiInstallPolicy {
+    param($State)
+    $status = [string](Get-AesStateValue $State 'Status')
+    $valid = [bool](Get-AesStateValue $State 'BackupValid')
+    $native = $status -in @('Original','OriginalWithBackup')
+    $eligible = $status -in @('Original','OriginalWithBackup','NoTrustedOriginalBackup','BackupSkipped','ExternalDrift','BackupCorrupt','MissingOriginalBackup')
+    $warning = ''
+    if (-not $valid) {
+        if ($native) {
+            $warning = '当前尚无有效原始备份。程序会先备份原生字体；如果无法创建可信备份，将跳过原始字体备份继续替换，届时可能无法通过本程序恢复到 Windows 原始字体。'
+        } elseif ($status -in @('Installed','PendingInstall','PendingRestore')) {
+            $warning = '没有有效的 Windows 原始字体备份，无法通过本程序恢复原生字体。'
+        } else {
+            $warning = '当前系统 Emoji 字体已被修改或无法确认原始状态，将跳过原始字体备份。继续后可能无法通过本程序恢复到 Windows 原始字体。'
+        }
+    } elseif ($eligible -and -not $native) {
+        $warning = '当前系统 Emoji 字体存在外部改动。继续将替换当前字体，保留已有的有效 Windows 原始备份。'
+    }
+    return @{
+        CanApply = ([bool](Get-AesStateValue $State 'Supported') -and $eligible)
+        CanRestore = ($valid -and $status -eq 'Installed')
+        UsePinnedApple = (-not $native)
+        NeedsConfirmation = ($eligible -and -not [string]::IsNullOrWhiteSpace($warning))
+        Warning = $warning
+    }
+}
+
+function Confirm-AesUiReplacement {
+    param($Owner, [string]$Message)
+    $choice = [Windows.MessageBox]::Show($Owner, ($Message + "`n`n是否继续？"), '确认替换 Emoji 字体', [Windows.MessageBoxButton]::YesNo, [Windows.MessageBoxImage]::Warning, [Windows.MessageBoxResult]::No)
+    return ($choice -eq [Windows.MessageBoxResult]::Yes)
+}
+
 function Get-AesExternalDriftDetails {
     param($State)
 
-    if ([string](Get-AesStateValue -State $State -Name 'Status') -ne 'ExternalDrift') {
+    if ([string](Get-AesStateValue -State $State -Name 'Status') -notin @('ExternalDrift','NoTrustedOriginalBackup','BackupSkipped','BackupCorrupt','MissingOriginalBackup')) {
         return ''
     }
     $lines = New-Object 'System.Collections.Generic.List[string]'
@@ -276,7 +316,12 @@ function Get-AesExternalDriftDetails {
     if (-not [string]::IsNullOrWhiteSpace($reason)) {
         $lines.Add(('原因：{0}' -f $reason))
     }
-    $lines.Add('请勿删除原始备份；如遇 Windows 更新或其他工具修改，请提供以上诊断输出。')
+    if ([bool](Get-AesStateValue $State 'BackupExists')) {
+        $lines.Add('请勿删除或覆盖已有备份资料；有效性以备份校验结果为准。')
+    } else {
+        $lines.Add('没有有效原始备份时，无法由本程序恢复 Windows 原始字体。')
+    }
+    $lines.Add('如遇 Windows 更新或其他工具修改，请保留以上诊断输出。')
     return ($lines -join [Environment]::NewLine)
 }
 
@@ -529,7 +574,7 @@ function Get-AesMutationResultStatus {
     }
     foreach ($item in @($CoreResult)) {
         $coreStatus = [string](Get-AesProperty -InputObject $item -Name 'Status')
-        if ($coreStatus -match '(?i)failed|denied|unsupported|error|drift|corrupt|interrupted') {
+        if ($coreStatus -match '(?i)failed|denied|unsupported|error|drift|corrupt|interrupted|confirmation' -or $coreStatus -in @('NoTrustedOriginalBackup','BackupSkipped','MissingOriginalBackup')) {
             return [ordered]@{ Status = 'failed'; PendingReboot = $false; Message = [string](Get-AesProperty -InputObject $item -Name 'Reason') }
         }
         $pendingValue = Get-AesProperty -InputObject $item -Name 'PendingReboot'
@@ -537,7 +582,7 @@ function Get-AesMutationResultStatus {
             $pending = $true
         }
     }
-    if ($stateStatus -match '(?i)failed|denied|unsupported|error|drift|corrupt|interrupted') {
+    if ($stateStatus -match '(?i)failed|denied|unsupported|error|drift|corrupt|interrupted|confirmation' -or $stateStatus -in @('NoTrustedOriginalBackup','BackupSkipped','MissingOriginalBackup')) {
         $reason = [string](Get-AesStateValue -State $State -Name 'Reason')
         if ([string]::IsNullOrWhiteSpace($reason)) {
             $reason = '系统事务返回了失败状态。'
@@ -552,7 +597,7 @@ function Get-AesMutationResultStatus {
         }
     }
 
-    if ($stateStatus -match '(?i)installed|active|hybrid|restored|original') {
+    if ($stateStatus -in @('Installed','Active','Hybrid','Restored','Original','OriginalWithBackup')) {
         $label = if ($RestoreOperation) { '原生字体恢复状态已确认。' } else { '字体状态已确认。' }
         return [ordered]@{ Status = 'installed'; PendingReboot = $false; Message = $label }
     }
@@ -570,7 +615,9 @@ function Invoke-AesMutationCore {
         [string]$FontPath,
         [string]$ReportFile,
         [string]$CoverageFile,
-        [string]$LogPath
+        [string]$LogPath,
+        [switch]$UsePinnedApple,
+        [switch]$BackupConsent
     )
 
     if (-not (Test-AesAdministrator)) {
@@ -581,13 +628,16 @@ function Invoke-AesMutationCore {
     switch ($ActionName) {
         'Apply' {
             if ([string]::IsNullOrWhiteSpace($FontPath) -or -not (Test-Path -LiteralPath $FontPath -PathType Leaf)) {
-                throw '待安装的混合字体不存在。'
+                throw '待安装的苹果字体不存在。'
             }
             if ([string]::IsNullOrWhiteSpace($ReportFile)) {
                 $ReportFile = Get-AesDefaultReportPath -ActionName 'apply'
             }
             [IO.Directory]::CreateDirectory((Split-Path -Parent $ReportFile)) | Out-Null
-            $coreResult = Invoke-AesCore -Name 'Install-AesFont' -Arguments @{ FontPath = $FontPath; ReportPath = $ReportFile }
+            $installArguments = @{ FontPath = $FontPath; AllowNoOriginalBackup = [bool]$BackupConsent }
+            if ($UsePinnedApple) { $installArguments.PinnedApple = $true }
+            else { $installArguments.ReportPath = $ReportFile }
+            $coreResult = Invoke-AesCore -Name 'Install-AesFont' -Arguments $installArguments
         }
         'Restore' {
             $coreResult = Invoke-AesCore -Name 'Restore-AesFont'
@@ -602,7 +652,12 @@ function Invoke-AesMutationCore {
 
     $state = Get-AesCurrentState
     $summary = Get-AesMutationResultStatus -State $state -CoreResult $coreResult -RestoreOperation ($ActionName -eq 'Restore')
-    if ($ActionName -eq 'Cancel' -and $summary.Status -notin @('pending_reboot','failed')) {
+    if ($ActionName -eq 'Apply' -and $summary.Status -ne 'failed' -and -not [bool](Get-AesStateValue $state 'BackupValid')) {
+        $summary.Message += ' 已跳过原始字体备份；没有有效备份，无法通过本程序恢复 Windows 原始字体。'
+    }
+    # Successful cancellation returns to the pre-install font, which may itself
+    # have no trusted original backup.  That idle diagnostic is not a failed undo.
+    if ($ActionName -eq 'Cancel' -and [string](Get-AesProperty $coreResult 'Status') -in @('Cancelled','NoPendingOperation')) {
         $summary.Status = 'cancelled'
         $summary.Message = '待重启操作已取消；系统字体尚未被本程序自动重启或强制替换。'
     }
@@ -615,7 +670,7 @@ function Invoke-AesMutationCore {
         $confirmed = $false
             foreach ($item in @($confirmation)) {
                 $confirmedStatus = [string](Get-AesProperty -InputObject $item -Name 'Status')
-                if ($confirmedStatus -match '(?i)installed|original|restored') {
+                if ($confirmedStatus -in @('Installed','Original','OriginalWithBackup','Restored')) {
                     $confirmed = $true
                 }
                 elseif ($null -ne $item -and $item -is [bool] -and [bool]$item) {
@@ -658,7 +713,9 @@ function Start-AesElevatedMutation {
         [string]$FontPath,
         [string]$ReportFile,
         [string]$CachePath,
-        [string]$CoverageFile
+        [string]$CoverageFile,
+        [switch]$UsePinnedApple,
+        [switch]$BackupConsent
     )
 
     $powershell = Get-AesPowerShellPath
@@ -666,6 +723,8 @@ function Start-AesElevatedMutation {
     foreach ($value in @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script:ScriptPath, '-Action', $ActionName, '-MutationOnly', '-PackageRoot', $script:PackageRoot, '-CacheRoot', $CachePath, '-UiRoot', $script:DataRoot)) {
         $arguments.Add([string]$value)
     }
+    if ($UsePinnedApple) { $arguments.Add('-PinnedApple') }
+    if ($BackupConsent) { $arguments.Add('-AllowNoOriginalBackup') }
     if (-not [string]::IsNullOrWhiteSpace($FontPath)) {
         $arguments.Add('-PreparedFontPath')
         $arguments.Add($FontPath)
@@ -735,7 +794,7 @@ function Invoke-AesWorkerAction {
             $confirmedState = $state
             foreach ($item in @($confirmation)) {
                 $confirmedStatus = [string](Get-AesProperty -InputObject $item -Name 'Status')
-                if ($confirmedStatus -match '(?i)installed|original|restored') {
+                if ($confirmedStatus -in @('Installed','Original','OriginalWithBackup','Restored')) {
                     $confirmed = $true
                     $confirmedState = $item
                 }
@@ -752,7 +811,8 @@ function Invoke-AesWorkerAction {
             elseif ($confirmed -and $stateStatus -eq 'Installed' -and [string](Get-AesStateValue -State $confirmedState -Name 'InstallationMode') -eq 'Pinned') {
                 $fileResult = Invoke-AesCore -Name 'Verify-AesInstallation'
                 if ([bool](Get-AesProperty -InputObject $fileResult -Name 'VerificationPassed')) {
-                    $message = '极简苹果字体的文件、备份和权限校验通过；未执行实际绘制验收。'
+                    $message = '苹果原版字体的文件和权限校验通过；未执行实际绘制验收。'
+                    if (-not [bool](Get-AesStateValue $fileResult 'BackupValid')) { $message += ' 无有效原始备份，无法通过本程序恢复原生字体。' }
                     $finalStatus = 'installed'
                 } else {
                     $message = '极简字体状态核验未通过：' + [string](Get-AesProperty -InputObject $fileResult -Name 'VerificationReason')
@@ -808,7 +868,7 @@ function Invoke-AesWorkerAction {
             if ($MutationOnly) {
                 $script:LastBuildCoveragePath = $CoveragePath
                 $mutationReport = if ([string]::IsNullOrWhiteSpace($ReportPath)) { Get-AesDefaultReportPath -ActionName 'apply' } else { [IO.Path]::GetFullPath($ReportPath) }
-                $summary = Invoke-AesMutationCore -ActionName 'Apply' -FontPath $PreparedFontPath -ReportFile $mutationReport -CoverageFile $CoveragePath -LogPath $script:CurrentLogPath
+                $summary = Invoke-AesMutationCore -ActionName 'Apply' -FontPath $PreparedFontPath -ReportFile $mutationReport -CoverageFile $CoveragePath -LogPath $script:CurrentLogPath -UsePinnedApple:$PinnedApple -BackupConsent:$AllowNoOriginalBackup
                 return
             }
             $state = Get-AesCurrentState
@@ -818,12 +878,23 @@ function Invoke-AesWorkerAction {
                 Write-AesStatus -ActionName $ActionName -Stage 'mutation' -Status $existing.Status -Percent 100 -Message $existing.Message -PendingReboot ([bool]$existing.PendingReboot) -State $state
                 return
             }
-            $original = Get-AesOriginalFontPath -State $state
+            $policy = Get-AesUiInstallPolicy -State $state
+            if (-not $policy.CanApply) { throw ('当前事务状态无法安排替换：' + [string]$state.Status + ' ' + [string]$state.Reason) }
+            if (-not [bool](Get-AesStateValue $state 'BackupValid') -and -not $AllowNoOriginalBackup -and $policy.UsePinnedApple) {
+                throw ($policy.Warning + ' 请在界面确认，或显式指定 -AllowNoOriginalBackup 后重试。')
+            }
             $cachePath = if ([string]::IsNullOrWhiteSpace($CacheRoot)) { Get-AesDefaultCacheRoot } else { [IO.Path]::GetFullPath($CacheRoot) }
             $progress = Invoke-AesWorkerProgress -ActionName $ActionName -LogPath $script:CurrentLogPath
-            $resources = Initialize-AesResources -PackageRoot $script:PackageRoot -CacheRoot $cachePath -Progress $progress
-            $buildRoot = Join-Path $script:DataRoot ('build\' + [Guid]::NewGuid().ToString('N'))
-            $build = Invoke-AesBuilder -Resources $resources -OriginalFont $original -BuildRoot $buildRoot -Progress $progress -LogPath $script:CurrentLogPath
+            if ($policy.UsePinnedApple) {
+                Write-AesLog -Path $script:CurrentLogPath -Message '当前字体不用于原生补齐；准备已校验的 Apple 原版字体。' -Level 'WARN'
+                $resources = Initialize-AesFontResource -PackageRoot $script:PackageRoot -CacheRoot $cachePath -Progress $progress
+                $build = @{ FontPath = $resources.AppleFont; CoveragePath = $null }
+            } else {
+                $original = Get-AesOriginalFontPath -State $state
+                $resources = Initialize-AesResources -PackageRoot $script:PackageRoot -CacheRoot $cachePath -Progress $progress
+                $buildRoot = Join-Path $script:DataRoot ('build\' + [Guid]::NewGuid().ToString('N'))
+                $build = Invoke-AesBuilder -Resources $resources -OriginalFont $original -BuildRoot $buildRoot -Progress $progress -LogPath $script:CurrentLogPath
+            }
             # The builder's coverage.json is the report that the core verifies
             # again against both input hashes.  Keep the full build bundle in
             # the per-user UI root so preview and report data never enter the
@@ -831,11 +902,11 @@ function Invoke-AesWorkerAction {
             $report = $build.CoveragePath
             Write-AesStatus -ActionName $ActionName -Stage 'elevation' -Status 'waiting_for_elevation' -Percent 85 -Message '资源已准备完成，等待系统变更所需的管理员授权。' -CoveragePath $build.CoveragePath -ReportFile $report -State $state
             if (Test-AesAdministrator) {
-                $summary = Invoke-AesMutationCore -ActionName 'Apply' -FontPath $build.FontPath -ReportFile $report -CoverageFile $build.CoveragePath -LogPath $script:CurrentLogPath
+                $summary = Invoke-AesMutationCore -ActionName 'Apply' -FontPath $build.FontPath -ReportFile $report -CoverageFile $build.CoveragePath -LogPath $script:CurrentLogPath -UsePinnedApple:([bool]$policy.UsePinnedApple) -BackupConsent:$AllowNoOriginalBackup
                 return
             }
             $mutationStartedUtc = [DateTime]::UtcNow
-            $exitCode = Start-AesElevatedMutation -ActionName 'Apply' -FontPath $build.FontPath -ReportFile $report -CachePath $resources.CacheRoot -CoverageFile $build.CoveragePath
+            $exitCode = Start-AesElevatedMutation -ActionName 'Apply' -FontPath $build.FontPath -ReportFile $report -CachePath $resources.CacheRoot -CoverageFile $build.CoveragePath -UsePinnedApple:([bool]$policy.UsePinnedApple) -BackupConsent:$AllowNoOriginalBackup
             Assert-AesElevatedOutcome -ExitCode $exitCode -ActionName 'Apply' -StartedUtc $mutationStartedUtc
             return
         }
@@ -874,7 +945,8 @@ function Invoke-AesWorkerAction {
 function Start-AesBackgroundAction {
     param(
         [Parameter(Mandatory = $true)][string]$ActionName,
-        [string]$CachePath
+        [string]$CachePath,
+        [switch]$BackupConsent
     )
 
     $powershell = Get-AesPowerShellPath
@@ -882,6 +954,7 @@ function Start-AesBackgroundAction {
     foreach ($value in @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script:ScriptPath, '-Action', $ActionName, '-PackageRoot', $script:PackageRoot, '-CacheRoot', $CachePath, '-UiRoot', $script:DataRoot)) {
         $arguments.Add([string]$value)
     }
+    if ($BackupConsent) { $arguments.Add('-AllowNoOriginalBackup') }
     $info = New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName = $powershell
     $info.Arguments = (($arguments | ForEach-Object { ConvertTo-AesCommandLineArgument -Value $_ }) -join ' ')
@@ -1228,6 +1301,7 @@ function Start-AesUi {
           <TextBlock Grid.Row="3" Grid.Column="0" Text="备份" Style="{StaticResource FieldLabelStyle}" />
           <TextBlock x:Name="BackupText" Grid.Row="3" Grid.Column="1" Text="读取中…" Style="{StaticResource FieldValueStyle}" />
         </Grid>
+        <TextBlock x:Name="BackupWarningText" Text="" Foreground="#9A5700" TextWrapping="Wrap" Margin="0,6,0,0" />
       </StackPanel>
     </Border>
     <Border Style="{StaticResource CardStyle}">
@@ -1288,6 +1362,7 @@ function Start-AesUi {
     $fontText = $window.FindName('FontText')
     $versionText = $window.FindName('VersionText')
     $backupText = $window.FindName('BackupText')
+    $backupWarningText = $window.FindName('BackupWarningText')
     $progressBar = $window.FindName('ProgressBar')
     $progressText = $window.FindName('ProgressText')
     $statusText = $window.FindName('StatusText')
@@ -1323,14 +1398,16 @@ function Start-AesUi {
             $fontText.ToolTip = $tooltipLines -join [Environment]::NewLine
             $currentStatus = [string](Get-AesStateValue -State $state -Name 'Status')
             $fontText.Text = Get-AesCurrentFontLabel -State $state
-            $backupExists = [bool](Get-AesStateValue -State $state -Name 'BackupExists')
+            $policy = Get-AesUiInstallPolicy -State $state
+            $backupValid = [bool](Get-AesStateValue -State $state -Name 'BackupValid')
             $backupPath = [string](Get-AesStateValue -State $state -Name 'BackupPath')
-            if ($backupExists) {
-                $backupText.Text = if ([string]::IsNullOrWhiteSpace($backupPath)) { '存在' } else { '存在：' + $backupPath }
+            if ($backupValid) {
+                $backupText.Text = if ([string]::IsNullOrWhiteSpace($backupPath)) { '有效原始备份' } else { '有效原始备份：' + $backupPath }
             }
             else {
-                $backupText.Text = '不存在'
+                $backupText.Text = '无有效原始备份，无法由本程序恢复'
             }
+            $backupWarningText.Text = $policy.Warning
             $statusValue = [string](Get-AesStateValue -State $state -Name 'Status')
             $reason = [string](Get-AesStateValue -State $state -Name 'Reason')
             $renderPending = [bool](Get-AesStateValue -State $state -Name 'RenderVerificationPending')
@@ -1338,16 +1415,18 @@ function Start-AesUi {
             $restartButton.IsEnabled = $pending
             $restartButton.Visibility = if ($pending) { [Windows.Visibility]::Visible } else { [Windows.Visibility]::Collapsed }
             $cancelButton.IsEnabled = $pending
-            $restoreButton.IsEnabled = $backupExists -and $statusValue -eq 'Installed'
-            $applyButton.IsEnabled = [bool](Get-AesStateValue -State $state -Name 'Supported') -and $statusValue -in @('Original','OriginalWithBackup')
+            $restoreButton.IsEnabled = $policy.CanRestore
+            $restoreButton.ToolTip = if ($backupValid) { '使用已校验的原始备份恢复 Windows 字体。' } else { '没有有效原始备份，无法由本程序恢复。' }
+            [Windows.Controls.ToolTipService]::SetShowOnDisabled($restoreButton, $true)
+            $applyButton.IsEnabled = $policy.CanApply
             if ($statusValue -match '(?i)pending|reboot|restart') {
                 $statusText.Text = '操作已安排，等待重启。请先保存工作；重启后再次打开工具验证。'
             }
             elseif (-not [string]::IsNullOrWhiteSpace($reason) -and -not [bool](Get-AesStateValue -State $state -Name 'Supported')) {
                 $statusText.Text = '系统不支持：' + $reason
             }
-            elseif ($statusValue -eq 'ExternalDrift') {
-                $statusText.Text = '检测到外部字体改动。请勿删除原始备份；如遇 Windows 更新或其他工具修改，请提供诊断输出。'
+            elseif ($statusValue -in @('ExternalDrift','NoTrustedOriginalBackup','BackupSkipped','BackupCorrupt','MissingOriginalBackup')) {
+                $statusText.Text = $policy.Warning + ' 可点击“一键替换”确认后继续。'
             }
             elseif ($statusValue -match '(?i)^installed$' -and $renderPending -and -not (Test-AesUiBusy) -and -not $script:VerifyWorkerRequested) {
                 $script:VerifyWorkerRequested = $true
@@ -1418,9 +1497,21 @@ function Start-AesUi {
             return
         }
         try {
+            $backupConsent = $false
+            if ($ActionName -eq 'Apply') {
+                $applyState = Get-AesCurrentState
+                $policy = Get-AesUiInstallPolicy -State $applyState
+                if (-not $policy.CanApply) { throw ('当前事务状态无法安排替换：' + [string]$applyState.Status) }
+                if ($policy.NeedsConfirmation) {
+                    $prompt = $policy.Warning
+                    if ($policy.UsePinnedApple) { $prompt += "`n`n将直接安装 Apple 原版字体，不使用当前字体进行原生补齐。" }
+                    if (-not (Confirm-AesUiReplacement -Owner $window -Message $prompt)) { $statusText.Text = '已取消替换，系统字体未改动。'; return }
+                    $backupConsent = -not [bool](Get-AesStateValue $applyState 'BackupValid')
+                }
+            }
             Initialize-AesAppDirectories
             $cachePath = if ([string]::IsNullOrWhiteSpace($CacheRoot)) { Get-AesDefaultCacheRoot } else { [IO.Path]::GetFullPath($CacheRoot) }
-            $script:UiWorker = Start-AesBackgroundAction -ActionName $ActionName -CachePath $cachePath
+            $script:UiWorker = Start-AesBackgroundAction -ActionName $ActionName -CachePath $cachePath -BackupConsent:$backupConsent
             $progressBar.Value = 0
             $progressText.Text = '启动：运行中'
             $statusText.Text = '后台操作已启动。系统变更会在需要时请求管理员授权。'

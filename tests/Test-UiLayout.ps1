@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework
 Add-Type -AssemblyName PresentationCore
 Add-Type -AssemblyName WindowsBase
@@ -9,7 +9,7 @@ $xaml = [regex]::Match($source, '(?s)function Start-AesUi.*?\$xaml = @''\r?\n(.*
 if ([string]::IsNullOrWhiteSpace($xaml)) { throw 'Main UI markup not found' }
 $actions = @('ApplyButton', 'RestoreButton', 'CancelButton', 'RestartButton', 'PanelEnableButton', 'PanelDisableButton', 'PanelStatusButton')
 
-foreach ($scenario in @('default', 'minimum', 'pending-long-text')) {
+foreach ($scenario in @('default', 'minimum', 'pending-long-text', 'no-backup-warning')) {
     $window = [Windows.Markup.XamlReader]::Parse($xaml)
     try {
         $window.WindowStartupLocation = 'Manual'
@@ -29,6 +29,12 @@ foreach ($scenario in @('default', 'minimum', 'pending-long-text')) {
             $window.FindName('BackupText').Text = 'C:\backup\' + ('long-folder-name\' * 16) + 'seguiemj.ttf'
             $window.FindName('PanelStatusText').Text = ('Panel status message. ' * 20)
             $window.FindName('StatusText').Text = ('Detailed operation message.' + [Environment]::NewLine) * 100
+        }
+        if ($scenario -eq 'no-backup-warning') {
+            $window.FindName('BackupText').Text = 'No valid original backup; restore unavailable.'
+            $window.FindName('BackupWarningText').Text = ('Current font cannot be confirmed as native. Original backup will be skipped. Restoring Windows font may be unavailable. ' * 4)
+            $window.FindName('RestoreButton').IsEnabled = $false
+            $window.FindName('ApplyButton').IsEnabled = $true
         }
         $window.Show()
         $window.UpdateLayout()

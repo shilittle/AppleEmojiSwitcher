@@ -246,8 +246,10 @@ function Remove-AesOwnedFile {
 
 function Get-AesHash {
     param([Parameter(Mandatory = $true)][string]$Path)
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
-    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+    try {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+        return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+    } catch { return $null }
 }
 
 function Get-AesFileSize {
@@ -332,6 +334,23 @@ function Test-AesFontRegistryTarget {
     return @{ Accepted = $true; Reason = ''; Value = $text; Kind = $kind; ResolvedPath = $resolved }
 }
 
+function Get-AesMicrosoftFontSignature {
+    param([hashtable]$Environment)
+    $hook = Get-AesMemberValue $script:AesTestBackend 'GetMicrosoftFontSignature'
+    if ($null -ne $hook) { return ConvertTo-AesHashtable (& $hook $Environment) }
+    try {
+        $signature = Get-AuthenticodeSignature -LiteralPath $Environment.TargetPath -ErrorAction Stop
+        $subject = if ($null -ne $signature.SignerCertificate) { [string]$signature.SignerCertificate.Subject } else { '' }
+        # Windows fonts are catalog-signed on supported systems.  Keep the
+        # cheap local trust check narrow: an arbitrary TI-owned file with the
+        # expected registry mapping is not enough to become a new baseline.
+        $accepted = ($signature.Status -eq 'Valid' -and [string]$signature.SignatureType -eq 'Catalog' -and $subject -match '(?i)(CN=Microsoft Windows|O=Microsoft Corporation)')
+        return @{ Accepted = $accepted; Status = [string]$signature.Status; SignatureType = [string]$signature.SignatureType; Subject = $subject }
+    } catch {
+        return @{ Accepted = $false; Status = 'Unavailable'; SignatureType = ''; Subject = ''; Reason = $_.Exception.Message }
+    }
+}
+
 function Get-AesMicrosoftSourceIdentity {
     param([hashtable]$Environment)
     $hook = Get-AesMemberValue $script:AesTestBackend 'GetMicrosoftSourceIdentity'
@@ -345,11 +364,13 @@ function Get-AesMicrosoftSourceIdentity {
     $owner = Get-AesSddlOwner $sddl
     $trustedInstaller = $owner -in @('TI', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
     $mapping = Test-AesFontRegistryTarget $Environment $registry
+    $signature = Get-AesMicrosoftFontSignature $Environment
     # The pinned Apple release deliberately keeps the original file descriptor
     # when staged.  It must never become a new Windows-native baseline merely
     # because its copied descriptor and registry mapping look legitimate.
     $knownPinnedAppleOutput = ($hash -eq $script:AesExpectedAppleSourceHash)
-    return @{ Accepted = ($hash -match '^[a-f0-9]{64}$' -and -not $knownPinnedAppleOutput -and $trustedInstaller -and [bool]$mapping.Accepted); Hash = $hash; Sddl = $sddl; Registry = $registry; OwnerTrustedInstaller = $trustedInstaller; FontOwner = $owner; MappingRetained = [bool]$mapping.Accepted; MappingReason = [string]$mapping.Reason; FontRegistryValue = $mapping.Value; FontRegistryKind = $mapping.Kind; FontRegistryResolvedPath = $mapping.ResolvedPath; KnownPinnedAppleOutput = $knownPinnedAppleOutput; Build = $Environment.Build; WindowsVersion = $Environment.WindowsVersion; KnownReferenceMatch = ($hash -eq $script:AesKnownLocalReferenceHash) }
+    $knownReferenceMatch = ($hash -eq $script:AesKnownLocalReferenceHash)
+    return @{ Accepted = ($hash -match '^[a-f0-9]{64}$' -and -not $knownPinnedAppleOutput -and $trustedInstaller -and [bool]$mapping.Accepted -and ([bool](Get-AesMemberValue $signature 'Accepted' $false) -or $knownReferenceMatch)); Hash = $hash; Sddl = $sddl; Registry = $registry; OwnerTrustedInstaller = $trustedInstaller; FontOwner = $owner; MappingRetained = [bool]$mapping.Accepted; MappingReason = [string]$mapping.Reason; FontRegistryValue = $mapping.Value; FontRegistryKind = $mapping.Kind; FontRegistryResolvedPath = $mapping.ResolvedPath; KnownPinnedAppleOutput = $knownPinnedAppleOutput; SignatureAccepted = [bool](Get-AesMemberValue $signature 'Accepted' $false); SignatureStatus = [string](Get-AesMemberValue $signature 'Status'); SignatureSubject = [string](Get-AesMemberValue $signature 'Subject'); Build = $Environment.Build; WindowsVersion = $Environment.WindowsVersion; KnownReferenceMatch = $knownReferenceMatch }
 }
 
 function Get-AesPendingEntries {
@@ -556,7 +577,16 @@ function New-AesRestoreAnchor {
     # The anchor deliberately shares the original file SDDL.  Its protected
     # parent grants Administrators DeleteChild, which is how cancellation and
     # the SYSTEM finalizer remove it without weakening the shared inode ACL.
-    $Journal.anchorPath = $anchor; $Journal.originalSddl = [string]$Metadata.originalSddl; $Journal.anchorCreating = $true
+    # `originalSddl` is historical backup metadata.  A replacement can now be
+    # approved without it, or after external drift.  Retain the descriptor of
+    # the live target as a separate transaction invariant for rollback.
+    $transactionSddl = [string](Get-AesMemberValue $Journal 'transactionSddl')
+    if ([string]::IsNullOrWhiteSpace($transactionSddl)) { $transactionSddl = [string]$Metadata.originalSddl }
+    if ([string]::IsNullOrWhiteSpace($transactionSddl)) { throw 'The current target security descriptor could not be captured.' }
+    $expectedTargetHash = [string](Get-AesMemberValue $Journal 'targetHash')
+    if ($expectedTargetHash -notmatch '^[a-fA-F0-9]{64}$' -or (Get-AesHash $Environment.TargetPath) -ne $expectedTargetHash.ToLowerInvariant()) { throw 'Target font bytes changed during transaction preparation.' }
+    if ((Get-AesSecuritySddl $Environment.TargetPath) -ne $transactionSddl) { throw 'Target SDDL drifted during transaction preparation.' }
+    $Journal.anchorPath = $anchor; $Journal.originalSddl = $transactionSddl; $Journal.transactionSddl = $transactionSddl; $Journal.anchorCreating = $true
     Write-AesJson $Paths.Journal $Journal $Paths.Root
     try { Create-AesRestoreAnchor $anchor $Environment.TargetPath }
     catch {
@@ -564,9 +594,9 @@ function New-AesRestoreAnchor {
         # did not.  This temporary Administrators grant is restored immediately.
         $original = Grant-AesTargetTemporaryAccess $Environment.TargetPath
         try {
-            if ($original -ne $Metadata.originalSddl) { throw 'Target SDDL drifted before restore-anchor creation.' }
+            if ($original -ne $transactionSddl) { throw 'Target SDDL drifted before restore-anchor creation.' }
             Create-AesRestoreAnchor $anchor $Environment.TargetPath
-        } finally { Set-AesSecuritySddl $Environment.TargetPath ([string]$Metadata.originalSddl) }
+        } finally { Set-AesSecuritySddl $Environment.TargetPath $transactionSddl }
     }
     if ((Get-AesHash $anchor) -ne (Get-AesHash $Environment.TargetPath)) { throw 'Restore anchor byte verification failed.' }
     $Journal.anchorCreating = $false; Write-AesJson $Paths.Journal $Journal $Paths.Root
@@ -583,8 +613,10 @@ function Prepare-AesBootReplacement {
     # exact original SDDL after the target link is replaced.
     $Journal.targetSecurityChanged = $true; $Journal.permissionLifecycle = 'SystemDeleteUntilBoot'; Write-AesJson $Paths.Journal $Journal $Paths.Root
     $Context.targetSecurityChanged = $true; $Context.queueAttempted = $true
+    $transactionSddl = [string](Get-AesMemberValue $Journal 'transactionSddl')
+    if ([string]::IsNullOrWhiteSpace($transactionSddl)) { $transactionSddl = [string]$Metadata.originalSddl }
     $returnedSddl = Grant-AesSystemDeleteUntilReboot $Environment.TargetPath
-    if ($returnedSddl -ne $Metadata.originalSddl) { throw 'Target SDDL drifted before SYSTEM Delete grant.' }
+    if ($returnedSddl -ne $transactionSddl) { throw 'Target SDDL drifted before SYSTEM Delete grant.' }
     Queue-AesReplace $Journal.stagePath $Environment.TargetPath
     $Context.queued = $true
 }
@@ -635,15 +667,22 @@ function Read-AesCoverageReport {
 
 function Test-AesBackupMetadata {
     param([hashtable]$Paths, [hashtable]$Environment)
-    $metadata = Read-AesJson $Paths.BackupMetadata
-    $fontExists = Test-Path -LiteralPath $Paths.BackupFont -PathType Leaf
-    if ($null -eq $metadata -and -not $fontExists) { return @{ Exists = $false; Valid = $false; Metadata = $null; Reason = '' } }
-    if ($null -eq $metadata -or [bool](Get-AesMemberValue $metadata '__AesCorrupt' $false) -or -not $fontExists) { return @{ Exists = $true; Valid = $false; Metadata = $metadata; Reason = 'Backup metadata or bytes are missing/corrupt.' } }
-    $originalHash = [string](Get-AesMemberValue $metadata 'originalHash')
-    if ([int](Get-AesMemberValue $metadata 'schemaVersion' 0) -ne 1 -or $originalHash -notmatch '^[a-fA-F0-9]{64}$') { return @{ Exists = $true; Valid = $false; Metadata = $metadata; Reason = 'Backup metadata does not contain a valid source hash.' } }
-    if ((Get-AesHash $Paths.BackupFont) -ne $originalHash.ToLowerInvariant()) { return @{ Exists = $true; Valid = $false; Metadata = $metadata; Reason = 'Backup font bytes do not match its recorded original.' } }
-    if ([string](Get-AesMemberValue $metadata 'originalSddl') -eq '' -or $null -eq (Get-AesMemberValue $metadata 'fontRegistry')) { return @{ Exists = $true; Valid = $false; Metadata = $metadata; Reason = 'Backup security or registry snapshot is incomplete.' } }
-    return @{ Exists = $true; Valid = $true; Metadata = $metadata; Reason = '' }
+    try {
+        $metadata = Read-AesJson $Paths.BackupMetadata
+        $fontExists = Test-Path -LiteralPath $Paths.BackupFont -PathType Leaf
+        if ($null -eq $metadata -and -not $fontExists) { return @{ Exists = $false; Valid = $false; Metadata = $null; Reason = '' } }
+        if ($null -eq $metadata -or [bool](Get-AesMemberValue $metadata '__AesCorrupt' $false) -or -not $fontExists) { return @{ Exists = $true; Valid = $false; Metadata = $metadata; Reason = 'Backup metadata or bytes are missing/corrupt.' } }
+        $originalHash = [string](Get-AesMemberValue $metadata 'originalHash')
+        if ([int](Get-AesMemberValue $metadata 'schemaVersion' 0) -ne 1 -or $originalHash -notmatch '^[a-fA-F0-9]{64}$') { return @{ Exists = $true; Valid = $false; Metadata = $metadata; Reason = 'Backup metadata does not contain a valid source hash.' } }
+        if ((Get-AesHash $Paths.BackupFont) -ne $originalHash.ToLowerInvariant()) { return @{ Exists = $true; Valid = $false; Metadata = $metadata; Reason = 'Backup font bytes do not match its recorded original.' } }
+        if ([string](Get-AesMemberValue $metadata 'originalSddl') -eq '' -or $null -eq (Get-AesMemberValue $metadata 'fontRegistry')) { return @{ Exists = $true; Valid = $false; Metadata = $metadata; Reason = 'Backup security or registry snapshot is incomplete.' } }
+        return @{ Exists = $true; Valid = $true; Metadata = $metadata; Reason = '' }
+    } catch {
+        # Status inspection must remain available when a pre-existing backup
+        # cannot be read.  Mutation still validates its protected path and
+        # never overwrites these bytes.
+        return @{ Exists = $true; Valid = $false; Metadata = $null; Reason = "Backup metadata or bytes cannot be read: $($_.Exception.Message)" }
+    }
 }
 
 function Get-AesInstallationMode {
@@ -714,6 +753,28 @@ function Test-AesFinalizerRegistered {
     }
 }
 
+function Test-AesCompletedJournal {
+    # A one-shot finalizer deliberately leaves journal.json as audit evidence.
+    # Treat it as completed only when the protected final state proves the same
+    # operation finished and no boot pair, anchor, or startup task remains.
+    param([hashtable]$Paths, $Journal, $Persistent, [hashtable]$Environment)
+    if ($null -eq $Journal -or [bool](Get-AesMemberValue $Journal '__AesCorrupt' $false)) { return $false }
+    if ($null -eq $Persistent -or [bool](Get-AesMemberValue $Persistent '__AesCorrupt' $false)) { return $false }
+    $operationId = [string](Get-AesMemberValue $Journal 'operationId')
+    if ($operationId -notmatch '^[a-f0-9]{32}$' -or $operationId -ne [string](Get-AesMemberValue $Persistent 'operationId')) { return $false }
+    if ([string]::IsNullOrWhiteSpace([string](Get-AesMemberValue $Persistent 'finalizedUtc'))) { return $false }
+    $stage = [string](Get-AesMemberValue $Journal 'stagePath')
+    $target = [string](Get-AesMemberValue $Journal 'targetPath')
+    if ($stage -and $target -and (Test-AesOwnedPath $stage $Paths.Root) -and $target.Equals($Environment.TargetPath, [StringComparison]::OrdinalIgnoreCase) -and (Test-AesPendingPair (Get-AesPendingEntries) $stage $target)) { return $false }
+    $anchor = [string](Get-AesMemberValue $Journal 'anchorPath')
+    if ($anchor) {
+        if (-not (Test-AesOwnedPath $anchor $Paths.Root) -or (Test-Path -LiteralPath $anchor -PathType Leaf)) { return $false }
+    }
+    $taskName = [string](Get-AesMemberValue $Journal 'finalizerTaskName')
+    if ($taskName -and (Test-AesFinalizerRegistered $taskName)) { return $false }
+    return $true
+}
+
 function New-AesBaseState {
     param([hashtable]$Environment, [string]$Status = 'Unknown', [string]$Reason = '')
     $support = Test-AesSupported $Environment
@@ -725,7 +786,7 @@ function New-AesBaseState {
         WindowsVersion = $Environment.WindowsVersion; Build = $Environment.Build; Architecture = $Environment.Architecture; IsElevated = $Environment.IsElevated
         Status = $Status; CurrentFont = $Environment.TargetPath; CurrentHash = $currentHash
         OriginalFont = if ($backup.Exists) { $paths.BackupFont } else { $Environment.TargetPath }
-        BackupExists = [bool]$backup.Exists; BackupPath = if ($backup.Exists) { $paths.BackupFont } else { $null }
+        BackupExists = [bool]$backup.Exists; BackupValid = [bool]$backup.Valid; BackupStatus = if ($backup.Valid) { 'TrustedOriginalBackup' } elseif ($backup.Exists) { 'BackupInvalid' } else { 'NotCreated' }; BackupReason = [string]$backup.Reason; BackupPath = if ($backup.Exists) { $paths.BackupFont } else { $null }
         InstallationMode = 'Unknown'; RenderVerificationPending = $false; RestartRequired = $false; Operation = $null; Message = $Reason
         DiagnosticCode = $null; OriginalHash = $null; RecordedOutputHash = $null; FontRegistryValue = $null; FontOwner = $null
         VerificationPassed = $false; VerificationReason = ''
@@ -752,7 +813,10 @@ function Set-AesExternalDriftDiagnostics {
         $Identity,
         [string]$IdentityError = ''
     )
-    $State.Status = 'ExternalDrift'
+    # Without a valid original backup this is a warning state, not an install
+    # veto.  Modified bytes remain untrusted until the caller explicitly opts
+    # in to replacing them without a restorable Windows-original backup.
+    $State.Status = if ([bool](Get-AesMemberValue $BackupInfo 'Valid' $false)) { 'ExternalDrift' } else { 'NoTrustedOriginalBackup' }
     $State.OriginalHash = $OriginalHash
     $State.RecordedOutputHash = $RecordedOutputHash
     Set-AesStateIdentityEvidence $State $Identity
@@ -808,6 +872,19 @@ function Get-AesSystemState {
         $persistent = Read-AesJson $paths.State
         $backupInfo = Test-AesBackupMetadata $paths $environment
         $originalHash = if ($backupInfo.Valid) { [string](Get-AesMemberValue $backupInfo.Metadata 'originalHash') } else { $null }
+        $state.BackupValid = [bool]$backupInfo.Valid
+        if ($backupInfo.Valid) {
+            $state.BackupStatus = 'TrustedOriginalBackup'; $state.BackupReason = ''
+        } else {
+            $recordedBackupStatus = [string](Get-AesMemberValue $journal 'backupStatus')
+            if ([string]::IsNullOrWhiteSpace($recordedBackupStatus)) { $recordedBackupStatus = [string](Get-AesMemberValue $persistent 'backupStatus') }
+            $recordedBackupReason = [string](Get-AesMemberValue $journal 'backupReason')
+            if ([string]::IsNullOrWhiteSpace($recordedBackupReason)) { $recordedBackupReason = [string](Get-AesMemberValue $persistent 'backupReason') }
+            # A persistent "trusted" marker cannot outlive the actual backup
+            # bytes.  Only an explicit skip remains meaningful without them.
+            $state.BackupStatus = if ($recordedBackupStatus -eq 'BackupSkipped') { 'BackupSkipped' } elseif ($backupInfo.Exists) { 'BackupInvalid' } else { 'NotCreated' }
+            $state.BackupReason = if ($recordedBackupReason) { $recordedBackupReason } else { [string]$backupInfo.Reason }
+        }
         $outputHash = [string](Get-AesMemberValue $persistent 'installedOutputHash')
         if (-not $outputHash) { $outputHash = [string](Get-AesMemberValue $persistent 'outputHash') }
         $state.OriginalHash = $originalHash
@@ -815,15 +892,24 @@ function Get-AesSystemState {
         $identity = $null
         $identityError = ''
         if ($null -ne $journal -and -not [bool](Get-AesMemberValue $journal '__AesCorrupt' $false)) {
+            $completedJournal = Test-AesCompletedJournal $paths $journal $persistent $environment
             $stage = [string](Get-AesMemberValue $journal 'stagePath')
             $target = [string](Get-AesMemberValue $journal 'targetPath')
             if ($stage -and $target -and (Test-AesOwnedPath $stage $paths.Root) -and $target.Equals($environment.TargetPath, [StringComparison]::OrdinalIgnoreCase) -and (Test-AesPendingPair (Get-AesPendingEntries) $stage $target)) {
+                if (-not $backupInfo.Valid) {
+                    $pendingBackupStatus = [string](Get-AesMemberValue $journal 'backupStatus')
+                    $state.BackupStatus = if ($pendingBackupStatus -eq 'BackupSkipped') { 'BackupSkipped' } elseif ($backupInfo.Exists) { 'BackupInvalid' } else { 'NotCreated' }
+                    $state.BackupReason = [string](Get-AesMemberValue $journal 'backupReason')
+                }
                 $state.Status = [string](Get-AesMemberValue $journal 'status' 'PendingInstall')
                 $state.RestartRequired = $true
                 $state.Operation = [string](Get-AesMemberValue $journal 'operation')
                 $state.InstallationMode = Get-AesInstallationMode $journal '' $state.Status
                 return $state
             }
+            if ($completedJournal) { $journal = $null }
+        }
+        if ($null -ne $journal -and -not [bool](Get-AesMemberValue $journal '__AesCorrupt' $false)) {
             $queuedOutput = [string](Get-AesMemberValue $journal 'pendingOutputHash')
             if (-not $queuedOutput) { $queuedOutput = [string](Get-AesMemberValue $journal 'outputHash') }
             if ($queuedOutput -match '^[a-fA-F0-9]{64}$' -and $state.CurrentHash -eq $queuedOutput.ToLowerInvariant()) {
@@ -840,8 +926,7 @@ function Get-AesSystemState {
             $state.Status = 'InterruptedTransaction'; $state.Reason = 'Transaction journal exists but its exact boot operation is not queued.'; return $state
         }
         if ($null -ne $journal -and [bool](Get-AesMemberValue $journal '__AesCorrupt' $false)) { $state.Status = 'InterruptedTransaction'; $state.Reason = 'Transaction journal is corrupt.'; return $state }
-        if ($state.BackupExists -and -not $backupInfo.Valid) { $state.Status = 'BackupCorrupt'; $state.Reason = $backupInfo.Reason; return $state }
-        if (-not $originalHash -and -not $state.BackupExists) {
+        if (-not $originalHash -and -not $backupInfo.Valid) {
             # A copied replacement can retain the original file descriptor and
             # registry mapping.  Do not let a known/raw Apple file, or a font
             # already recorded as tool output, become a new native baseline
@@ -855,8 +940,11 @@ function Get-AesSystemState {
                 } catch { $identityError = $_.Exception.Message }
             }
         }
-        if ($originalHash -and $state.CurrentHash -eq $originalHash.ToLowerInvariant()) { $state.Status = if ($state.BackupExists) { 'OriginalWithBackup' } else { 'Original' }; $state.InstallationMode = 'Original'; return $state }
-        if ($state.BackupExists -and $outputHash -match '^[a-fA-F0-9]{64}$' -and $state.CurrentHash -eq $outputHash.ToLowerInvariant()) {
+        if ($originalHash -and $state.CurrentHash -eq $originalHash.ToLowerInvariant()) {
+            $state.Status = if ($backupInfo.Valid) { 'OriginalWithBackup' } elseif ($backupInfo.Exists) { 'NoTrustedOriginalBackup' } else { 'Original' }
+            $state.InstallationMode = 'Original'; return $state
+        }
+        if ($outputHash -match '^[a-fA-F0-9]{64}$' -and $state.CurrentHash -eq $outputHash.ToLowerInvariant()) {
             $state.Status = 'Installed'; $state.InstallationMode = Get-AesInstallationMode $persistent $outputHash 'Installed'; $state.RenderVerificationPending = ($state.InstallationMode -eq 'Built'); return $state
         }
         if ($null -eq $identity) {
@@ -866,7 +954,7 @@ function Get-AesSystemState {
         Set-AesExternalDriftDiagnostics $state $backupInfo $originalHash $outputHash $identity $identityError
         return $state
     } catch {
-        return @{ Supported = $false; Reason = $_.Exception.Message; WindowsVersion = $null; Build = $null; Architecture = $null; IsElevated = $false; Status = 'Error'; CurrentFont = $null; CurrentHash = $null; OriginalFont = $null; BackupExists = $false; BackupPath = $null; InstallationMode = 'Unknown'; RenderVerificationPending = $false; RestartRequired = $false; Operation = $null; Message = $_.Exception.Message; VerificationPassed = $false; VerificationReason = $_.Exception.Message }
+        return @{ Supported = $false; Reason = $_.Exception.Message; WindowsVersion = $null; Build = $null; Architecture = $null; IsElevated = $false; Status = 'Error'; CurrentFont = $null; CurrentHash = $null; OriginalFont = $null; BackupExists = $false; BackupValid = $false; BackupStatus = 'NotCreated'; BackupReason = ''; BackupPath = $null; InstallationMode = 'Unknown'; RenderVerificationPending = $false; RestartRequired = $false; Operation = $null; Message = $_.Exception.Message; VerificationPassed = $false; VerificationReason = $_.Exception.Message }
     }
 }
 
@@ -936,7 +1024,11 @@ function New-AesStageFont {
         # The boot-time moved file inherits this original descriptor.  Its
         # stage parent gives SYSTEM DeleteChild, so Session Manager can consume
         # the source even when this descriptor itself lacks DELETE.
-        Set-AesSecuritySddl $stage ([string]$Metadata.originalSddl)
+        $outputSddl = [string](Get-AesMemberValue $Journal 'outputSddl')
+        if ([string]::IsNullOrWhiteSpace($outputSddl)) { $outputSddl = [string](Get-AesMemberValue $Journal 'transactionSddl') }
+        if ([string]::IsNullOrWhiteSpace($outputSddl)) { $outputSddl = [string]$Metadata.originalSddl }
+        if ([string]::IsNullOrWhiteSpace($outputSddl)) { throw 'Transaction output security was not captured.' }
+        Set-AesSecuritySddl $stage $outputSddl
         $Journal.stagePath = $stage; Write-AesJson $Paths.Journal $Journal $Paths.Root
         return $stage
     } catch { Remove-AesOwnedFile $stage $Paths; throw }
@@ -974,7 +1066,8 @@ function Install-AesFont {
     param(
         [Parameter(Mandatory = $true)][string]$FontPath,
         [Parameter(ParameterSetName = 'Built', Mandatory = $true)][string]$ReportPath,
-        [Parameter(ParameterSetName = 'Pinned', Mandatory = $true)][switch]$PinnedApple
+        [Parameter(ParameterSetName = 'Pinned', Mandatory = $true)][switch]$PinnedApple,
+        [switch]$AllowNoOriginalBackup
     )
     # $PSCmdlet is not reliably retained through the mutex callback's dynamic
     # scope on Windows PowerShell 5.1.  Capture the selected set before it.
@@ -984,11 +1077,16 @@ function Install-AesFont {
         $failure = Get-AesMutationFailure $environment
         if ($failure) { $result = New-AesBaseState $environment 'Denied' $failure; return $result }
         $context = @{ queued = $false; queueAttempted = $false; createdBackup = $false; stagePath = $null; anchorPath = $null; targetSecurityChanged = $false; originalSddl = $null; journal = $null; ownsJournal = $false; wroteState = $false }
+        $consentRequired = $false
+        $backupSkipReason = ''
         try {
             $source = [System.IO.Path]::GetFullPath($FontPath)
             if (-not (Test-Path -LiteralPath $source -PathType Leaf) -or [System.IO.Path]::GetExtension($source).ToLowerInvariant() -ne '.ttf') { throw 'FontPath must name an existing .ttf file.' }
             if ($source.Equals($environment.TargetPath, [StringComparison]::OrdinalIgnoreCase)) { throw 'The replacement font cannot be the system target.' }
             $currentHash = Get-AesHash $environment.TargetPath
+            if ($currentHash -notmatch '^[a-fA-F0-9]{64}$') { throw 'The current Segoe UI Emoji target is missing or unreadable; a safe boot-time replacement cannot be prepared.' }
+            $transactionSddl = Get-AesSecuritySddl $environment.TargetPath
+            if ([string]::IsNullOrWhiteSpace($transactionSddl)) { throw 'The current Segoe UI Emoji security descriptor could not be captured.' }
             $installationMode = if ($requestedParameterSet -eq 'Pinned') { 'Pinned' } else { 'Built' }
             # Pinned mode never takes a caller-supplied report as authority.  It
             # accepts exactly one release byte stream, before any backup, queue,
@@ -999,45 +1097,102 @@ function Install-AesFont {
             $existing = Test-AesBackupMetadata $paths $environment
             $persistent = Read-AesJson $paths.State
             $metadata = $null
-            if ($existing.Exists) {
-                if (-not $existing.Valid) { throw 'Existing backup is corrupt or belongs to another build; it will not be overwritten.' }
+            $oldJournal = Read-AesJson $paths.Journal
+            $oldJournalCompleted = $false
+            if ($null -ne $oldJournal) {
+                if ([bool](Get-AesMemberValue $oldJournal '__AesCorrupt' $false)) { throw 'Transaction journal is corrupt; resolve the interrupted transaction before replacing the font.' }
+                if (Test-AesPendingPair (Get-AesPendingEntries) (Get-AesMemberValue $oldJournal 'stagePath') (Get-AesMemberValue $oldJournal 'targetPath')) { return (Get-AesSystemState) }
+                $oldJournalCompleted = Test-AesCompletedJournal $paths $oldJournal $persistent $environment
+            }
+            $knownState = Get-AesSystemState
+            # Never queue a second replacement: changing mode still requires a
+            # completed restore/reboot boundary when a backup exists, and no
+            # backup does not make an already-recorded installation repeatable.
+            if ($knownState.Status -eq 'Installed') { return $knownState }
+            if ($null -ne $oldJournal -and -not $oldJournalCompleted) { throw 'An interrupted transaction journal exists; resolve it before replacing the font.' }
+            if ($oldJournalCompleted) { $oldJournal = $null }
+            $oldAnchor = [string](Get-AesMemberValue $oldJournal 'anchorPath')
+            if ($oldAnchor -and (Test-Path -LiteralPath $oldAnchor -PathType Leaf)) { throw 'A previous boot finalizer has not restored its anchor yet.' }
+            $identity = $null
+            if ($existing.Valid) {
                 $metadata = $existing.Metadata
-                $oldJournal = Read-AesJson $paths.Journal
-                if ($null -ne $oldJournal -and -not [bool](Get-AesMemberValue $oldJournal '__AesCorrupt' $false) -and (Test-AesPendingPair (Get-AesPendingEntries) (Get-AesMemberValue $oldJournal 'stagePath') (Get-AesMemberValue $oldJournal 'targetPath'))) { return (Get-AesSystemState) }
-                $knownState = Get-AesSystemState
-                # Do not queue or overwrite a second tool-mode font.  Changing
-                # between Built and Pinned is intentionally a restore/reboot
-                # boundary so the verified original remains the only crossover.
-                if ($knownState.Status -eq 'Installed') { return $knownState }
-                if ($currentHash -ne ([string]$metadata.originalHash).ToLowerInvariant()) { throw 'External font drift was detected; install will not overwrite it.' }
-                $oldAnchor = [string](Get-AesMemberValue $oldJournal 'anchorPath')
-                if ($oldAnchor -and (Test-Path -LiteralPath $oldAnchor -PathType Leaf)) { throw 'A previous boot finalizer has not restored its anchor yet.' }
             } else {
-                $recordedOutputHash = [string](Get-AesMemberValue $persistent 'installedOutputHash')
-                if (-not $recordedOutputHash) { $recordedOutputHash = [string](Get-AesMemberValue $persistent 'outputHash') }
-                if ($currentHash -eq $script:AesExpectedAppleSourceHash -or ($recordedOutputHash -match '^[a-fA-F0-9]{64}$' -and $currentHash -eq $recordedOutputHash.ToLowerInvariant())) {
-                    throw 'A replacement font is present but no verified original backup exists; install will not treat it as a native baseline.'
+                if ($existing.Exists) {
+                    $backupSkipReason = "Existing original backup is invalid and will not be overwritten: $($existing.Reason)"
+                } else {
+                    $recordedOutputHash = [string](Get-AesMemberValue $persistent 'installedOutputHash')
+                    if (-not $recordedOutputHash) { $recordedOutputHash = [string](Get-AesMemberValue $persistent 'outputHash') }
+                    if ($currentHash -eq $script:AesExpectedAppleSourceHash -or ($recordedOutputHash -match '^[a-fA-F0-9]{64}$' -and $currentHash -eq $recordedOutputHash.ToLowerInvariant())) {
+                        $backupSkipReason = 'The current font is a known or recorded replacement and will not be treated as a Windows-original backup source.'
+                    } else {
+                        try { $identity = Get-AesMicrosoftSourceIdentity $environment } catch { $backupSkipReason = "Current font cannot be identified as a trusted Windows original: $($_.Exception.Message)" }
+                        if ($null -ne $identity -and [bool]$identity.Accepted) {
+                            if ($currentHash -ne [string]$identity.Hash) { throw 'The current target changed during baseline inspection.' }
+                        } elseif ([string]::IsNullOrWhiteSpace($backupSkipReason)) {
+                            $backupSkipReason = 'The current Segoe UI Emoji font is modified or cannot be confirmed as a Windows-original baseline.'
+                        }
+                    }
                 }
-                $identity = Get-AesMicrosoftSourceIdentity $environment
-                if (-not [bool]$identity.Accepted) { throw 'The current Segoe UI Emoji source is not a verified Microsoft/TrustedInstaller baseline.' }
-                if ($currentHash -ne [string]$identity.Hash) { throw 'The current target changed during baseline inspection.' }
             }
             if ($installationMode -eq 'Built') { [void](Read-AesCoverageReport $ReportPath $source $currentHash) }
             $operationId = [guid]::NewGuid().ToString('N')
-            $journal = @{ schemaVersion = 1; operationId = $operationId; operation = 'Install'; status = 'PreparingInstall'; targetPath = $environment.TargetPath; stagePath = $null; pendingOutputHash = $sourceHash; outputHash = $sourceHash; installationMode = $installationMode; renderVerificationPending = ($installationMode -eq 'Built'); targetSecurityChanged = $false; createdUtc = [DateTime]::UtcNow.ToString('o') }
+            $journal = @{ schemaVersion = 1; operationId = $operationId; operation = 'Install'; status = 'PreparingInstall'; targetPath = $environment.TargetPath; targetHash = $currentHash; transactionSddl = $transactionSddl; outputSddl = $transactionSddl; stagePath = $null; pendingOutputHash = $sourceHash; outputHash = $sourceHash; installationMode = $installationMode; backupStatus = if ($existing.Valid) { 'TrustedOriginalBackup' } else { 'NotCreated' }; backupReason = ''; renderVerificationPending = ($installationMode -eq 'Built'); targetSecurityChanged = $false; createdUtc = [DateTime]::UtcNow.ToString('o') }
             $context.journal = $journal
             Write-AesJson $paths.Journal $journal $paths.Root
             $context.ownsJournal = $true
-            if ($null -eq $metadata) { $metadata = New-AesBackup $paths $environment $journal $identity; $context.createdBackup = $true }
-            $context.originalSddl = $metadata.originalSddl
-            $stage = New-AesStageFont $source $paths $metadata $journal; $context.stagePath = $stage
-            Prepare-AesBootReplacement $paths $environment $metadata $journal $context; $context.anchorPath = [string]$journal.anchorPath
+            # This is the ACL that must be restored even if trusted-backup
+            # creation itself has to temporarily grant access and then fails.
+            $context.originalSddl = $transactionSddl
+            if ($null -eq $metadata -and $null -ne $identity -and [bool]$identity.Accepted) {
+                # Mark ownership before copying so a failed metadata write cannot
+                # leave a partial newly-created backup behind.
+                $context.createdBackup = $true
+                $context.targetSecurityChanged = $true
+                try {
+                    $metadata = New-AesBackup $paths $environment $journal $identity
+                    $journal.backupStatus = 'TrustedOriginalBackup'; $journal.backupReason = ''
+                    Write-AesJson $paths.Journal $journal $paths.Root
+                    $context.targetSecurityChanged = $false
+                }
+                catch {
+                    $backupSkipReason = "A trusted original backup could not be created: $($_.Exception.Message)"
+                    try {
+                        # Do not continue with a half-created backup or a
+                        # temporary ACL grant.  These files were absent before
+                        # this invocation, so only they are safe to remove.
+                        Set-AesSecuritySddl $environment.TargetPath $transactionSddl
+                        if ((Get-AesSecuritySddl $environment.TargetPath) -ne $transactionSddl) { throw 'Target SDDL did not restore after backup failure.' }
+                        Remove-AesOwnedFile $paths.BackupFont $paths
+                        Remove-AesOwnedFile $paths.BackupMetadata $paths
+                        if ((Test-Path -LiteralPath $paths.BackupFont -PathType Leaf) -or (Test-Path -LiteralPath $paths.BackupMetadata -PathType Leaf)) { throw 'Partial backup files could not be removed.' }
+                        $journal.targetSecurityChanged = $false; Write-AesJson $paths.Journal $journal $paths.Root
+                        $context.createdBackup = $false; $context.targetSecurityChanged = $false
+                    } catch { throw "Trusted backup creation failed and its rollback could not be completed: $($_.Exception.Message)" }
+                }
+            }
+            if ($null -eq $metadata) {
+                if (-not $AllowNoOriginalBackup) {
+                    $consentRequired = $true
+                    throw "No trusted Windows-original backup is available. Confirm replacement without backup by using AllowNoOriginalBackup. $backupSkipReason"
+                }
+                $journal.backupStatus = 'BackupSkipped'; $journal.backupReason = $backupSkipReason
+                if ([string]::IsNullOrWhiteSpace([string]$journal.backupReason)) { $journal.backupReason = 'No trusted Windows-original backup is available.' }
+                Write-AesJson $paths.Journal $journal $paths.Root
+            }
+            $transactionMetadata = @{ originalSddl = $transactionSddl }
+            $stage = New-AesStageFont $source $paths $transactionMetadata $journal; $context.stagePath = $stage
+            Prepare-AesBootReplacement $paths $environment $transactionMetadata $journal $context; $context.anchorPath = [string]$journal.anchorPath
             $journal.status = 'PendingInstall'; Write-AesJson $paths.Journal $journal $paths.Root
-            Write-AesJson $paths.State @{ schemaVersion = 1; status = 'PendingInstall'; installedOutputHash = $sourceHash; pendingOutputHash = $sourceHash; pendingOperation = 'Install'; installationMode = $installationMode; pendingInstallationMode = $installationMode; renderVerificationPending = ($installationMode -eq 'Built'); operationId = $operationId; updatedUtc = [DateTime]::UtcNow.ToString('o') } $paths.Root
+            Write-AesJson $paths.State @{ schemaVersion = 1; status = 'PendingInstall'; installedOutputHash = $sourceHash; pendingOutputHash = $sourceHash; pendingOperation = 'Install'; installationMode = $installationMode; pendingInstallationMode = $installationMode; backupStatus = [string]$journal.backupStatus; backupReason = [string]$journal.backupReason; transactionSddl = $transactionSddl; outputSddl = $transactionSddl; renderVerificationPending = ($installationMode -eq 'Built'); operationId = $operationId; updatedUtc = [DateTime]::UtcNow.ToString('o') } $paths.Root
             $context.wroteState = $true
             return (Get-AesSystemState)
         } catch {
             Invoke-AesInstallRollback $context $paths $environment
+            if ($consentRequired) {
+                $result = New-AesBaseState $environment 'ConfirmationRequired' $_.Exception.Message
+                $result.BackupValid = $false; $result.BackupReason = $backupSkipReason
+                return $result
+            }
             return (New-AesBaseState $environment 'Failed' $_.Exception.Message)
         }
     }
@@ -1057,6 +1212,9 @@ function Restore-AesFont {
             $backup = Test-AesBackupMetadata $paths $environment
             if (-not $backup.Valid) { throw 'A valid original backup is required before restore.' }
             $currentHash = Get-AesHash $environment.TargetPath
+            if ($currentHash -notmatch '^[a-fA-F0-9]{64}$') { throw 'The current Segoe UI Emoji target is missing or unreadable; a safe boot-time restore cannot be prepared.' }
+            $transactionSddl = Get-AesSecuritySddl $environment.TargetPath
+            if ([string]::IsNullOrWhiteSpace($transactionSddl)) { throw 'The current Segoe UI Emoji security descriptor could not be captured.' }
             $persistent = Read-AesJson $paths.State
             $installedOutputHash = [string](Get-AesMemberValue $persistent 'installedOutputHash')
             if (-not $installedOutputHash) { $installedOutputHash = [string](Get-AesMemberValue $persistent 'outputHash') }
@@ -1068,15 +1226,15 @@ function Restore-AesFont {
             $oldAnchor = [string](Get-AesMemberValue $oldJournal 'anchorPath')
             if ($oldAnchor -and (Test-Path -LiteralPath $oldAnchor -PathType Leaf)) { throw 'A previous boot finalizer has not restored its anchor yet.' }
             $operationId = [guid]::NewGuid().ToString('N')
-            $journal = @{ schemaVersion = 1; operationId = $operationId; operation = 'Restore'; status = 'PreparingRestore'; targetPath = $environment.TargetPath; stagePath = $null; pendingOutputHash = $backup.Metadata.originalHash; outputHash = $backup.Metadata.originalHash; installationMode = $installedMode; pendingInstallationMode = 'Original'; renderVerificationPending = $false; targetSecurityChanged = $false; createdUtc = [DateTime]::UtcNow.ToString('o') }
+            $journal = @{ schemaVersion = 1; operationId = $operationId; operation = 'Restore'; status = 'PreparingRestore'; targetPath = $environment.TargetPath; targetHash = $currentHash; transactionSddl = $transactionSddl; outputSddl = [string]$backup.Metadata.originalSddl; stagePath = $null; pendingOutputHash = $backup.Metadata.originalHash; outputHash = $backup.Metadata.originalHash; installationMode = $installedMode; pendingInstallationMode = 'Original'; backupStatus = 'TrustedOriginalBackup'; backupReason = ''; renderVerificationPending = $false; targetSecurityChanged = $false; createdUtc = [DateTime]::UtcNow.ToString('o') }
             $context.journal = $journal
             Write-AesJson $paths.Journal $journal $paths.Root
             $context.ownsJournal = $true
             $stage = New-AesStageFont $paths.BackupFont $paths $backup.Metadata $journal; $context.stagePath = $stage
-            $context.originalSddl = $backup.Metadata.originalSddl
+            $context.originalSddl = $transactionSddl
             Prepare-AesBootReplacement $paths $environment $backup.Metadata $journal $context; $context.anchorPath = [string]$journal.anchorPath
             $journal.status = 'PendingRestore'; Write-AesJson $paths.Journal $journal $paths.Root
-            Write-AesJson $paths.State @{ schemaVersion = 1; status = 'PendingRestore'; installedOutputHash = $installedOutputHash; pendingOutputHash = $backup.Metadata.originalHash; pendingOperation = 'Restore'; installationMode = $installedMode; pendingInstallationMode = 'Original'; renderVerificationPending = $false; operationId = $operationId; updatedUtc = [DateTime]::UtcNow.ToString('o') } $paths.Root
+            Write-AesJson $paths.State @{ schemaVersion = 1; status = 'PendingRestore'; installedOutputHash = $installedOutputHash; pendingOutputHash = $backup.Metadata.originalHash; pendingOperation = 'Restore'; installationMode = $installedMode; pendingInstallationMode = 'Original'; backupStatus = 'TrustedOriginalBackup'; backupReason = ''; transactionSddl = $transactionSddl; outputSddl = [string]$backup.Metadata.originalSddl; renderVerificationPending = $false; operationId = $operationId; updatedUtc = [DateTime]::UtcNow.ToString('o') } $paths.Root
             $context.wroteState = $true
             return (Get-AesSystemState)
         } catch {
@@ -1123,6 +1281,13 @@ function Undo-AesPendingOperation {
             } else {
                 $prior.installationMode = Get-AesInstallationMode $prior ([string](Get-AesMemberValue $prior 'installedOutputHash')) 'Installed'
                 $prior.renderVerificationPending = ($prior.installationMode -eq 'Built')
+                # The staged restore carried the backup ACL, but cancellation
+                # left the installed Apple target in place and restored the
+                # live pre-restore descriptor.  Keep verification aligned with
+                # the bytes that actually remain active.
+                $cancelledOutputSddl = [string](Get-AesMemberValue $journal 'transactionSddl')
+                if ([string]::IsNullOrWhiteSpace($cancelledOutputSddl)) { $cancelledOutputSddl = [string](Get-AesMemberValue $journal 'originalSddl') }
+                if (-not [string]::IsNullOrWhiteSpace($cancelledOutputSddl)) { $prior.outputSddl = $cancelledOutputSddl }
             }
             Write-AesJson $paths.State $prior $paths.Root
             return (New-AesBaseState $environment 'Cancelled' '')
@@ -1153,18 +1318,23 @@ function Verify-AesInstallation {
         $environment = Get-AesEnvironment
         $paths = Get-AesPaths $environment
         $backup = Test-AesBackupMetadata $paths $environment
-        if ($backup.Exists -and -not $backup.Valid) { throw $backup.Reason }
 
         $expectedHash = $null
         $expectedSddl = $null
         if ($result.Status -eq 'Installed') {
-            if (-not $backup.Valid) { throw 'An installed replacement requires a verified original backup.' }
             $persistent = Read-AesJson $paths.State
             if ($null -eq $persistent -or [bool](Get-AesMemberValue $persistent '__AesCorrupt' $false)) { throw 'Installed font state is missing or corrupt.' }
             $expectedHash = [string](Get-AesMemberValue $persistent 'installedOutputHash')
             if (-not $expectedHash) { $expectedHash = [string](Get-AesMemberValue $persistent 'outputHash') }
             if ($expectedHash -notmatch '^[a-fA-F0-9]{64}$') { throw 'Installed font state does not contain a valid output hash.' }
-            $expectedSddl = [string](Get-AesMemberValue $backup.Metadata 'originalSddl')
+            $expectedSddl = [string](Get-AesMemberValue $persistent 'outputSddl')
+            if ([string]::IsNullOrWhiteSpace($expectedSddl)) { $expectedSddl = [string](Get-AesMemberValue $persistent 'transactionSddl') }
+            if ([string]::IsNullOrWhiteSpace($expectedSddl) -and $backup.Valid) { $expectedSddl = [string](Get-AesMemberValue $backup.Metadata 'originalSddl') }
+            if ([string]::IsNullOrWhiteSpace($expectedSddl)) {
+                $completedJournal = Read-AesJson $paths.Journal
+                if ($null -ne $completedJournal -and -not [bool](Get-AesMemberValue $completedJournal '__AesCorrupt' $false)) { $expectedSddl = [string](Get-AesMemberValue $completedJournal 'transactionSddl') }
+            }
+            if ([string]::IsNullOrWhiteSpace($expectedSddl)) { throw 'Installed font state does not contain the captured transaction owner/group/DACL.' }
             if ($result.InstallationMode -eq 'Pinned' -and ((Get-AesFileSize $environment.TargetPath) -ne $script:AesExpectedAppleSourceSize -or $expectedHash.ToLowerInvariant() -ne $script:AesExpectedAppleSourceHash)) {
                 throw 'Pinned Apple installation does not match its exact approved file identity.'
             }
@@ -1194,7 +1364,7 @@ function Verify-AesInstallation {
             if ($taskName -and (Test-AesFinalizerRegistered $taskName)) { throw 'Startup finalizer is still registered; permission rollback is incomplete.' }
         }
         $result.VerificationPassed = $true
-        $result.VerificationReason = 'Font bytes, backup bytes, and original owner/group/DACL state are verified.'
+        $result.VerificationReason = if ($result.Status -eq 'Installed' -and -not $backup.Valid) { 'Installed font bytes and captured transaction owner/group/DACL are verified; no Windows-original backup is available.' } else { 'Font bytes and captured owner/group/DACL state are verified.' }
     } catch {
         $result.VerificationPassed = $false
         $result.VerificationReason = $_.Exception.Message
@@ -1214,6 +1384,8 @@ function Confirm-AesState {
         $environment = Get-AesEnvironment; $paths = Get-AesPaths $environment
         $journal = Read-AesJson $paths.Journal
         if ($null -eq $journal -or [bool](Get-AesMemberValue $journal '__AesCorrupt' $false)) { return $state }
+        $persistent = Read-AesJson $paths.State
+        if (Test-AesCompletedJournal $paths $journal $persistent $environment) { return (Get-AesSystemState) }
         $stage = [string](Get-AesMemberValue $journal 'stagePath')
         $target = [string](Get-AesMemberValue $journal 'targetPath')
         $outputHash = [string](Get-AesMemberValue $journal 'outputHash')
@@ -1228,6 +1400,12 @@ function Confirm-AesState {
                 $confirmed.Status = 'Installed'; $confirmed.Reason = 'The queued replacement font was verified after restart.'
                 $confirmed.InstallationMode = Get-AesInstallationMode $journal $outputHash 'Installed'
                 $confirmed.RenderVerificationPending = ($confirmed.InstallationMode -eq 'Built')
+                $backup = Test-AesBackupMetadata $paths $environment
+                if (-not $backup.Valid) {
+                    $confirmed.BackupValid = $false
+                    $confirmed.BackupStatus = [string](Get-AesMemberValue $journal 'backupStatus' 'BackupSkipped')
+                    $confirmed.BackupReason = [string](Get-AesMemberValue $journal 'backupReason')
+                }
             }
             return $confirmed
         }
@@ -1235,7 +1413,7 @@ function Confirm-AesState {
         if ($backup.Valid -and $confirmed.CurrentHash -eq ([string](Get-AesMemberValue $backup.Metadata 'originalHash')).ToLowerInvariant()) {
             $confirmed.Status = 'NotApplied'; $confirmed.Reason = 'The queued operation was not applied at restart.'; $confirmed.InstallationMode = 'Original'; return $confirmed
         }
-        $confirmed.Status = 'ExternalDrift'; $confirmed.Reason = 'The post-restart font hash differs from the queued output.'; return $confirmed
+        $confirmed.Status = if ($backup.Valid) { 'ExternalDrift' } else { 'NoTrustedOriginalBackup' }; $confirmed.Reason = 'The post-restart font hash differs from the queued output.'; return $confirmed
     } catch { return $state }
     return $state
 }

@@ -1,8 +1,8 @@
 # Apple Emoji Switcher
 
-在 Windows 上使用 Apple 风格 Emoji，保留原生字体备份，随时可以恢复。面向 Windows 10/11 x64，中文界面、解压即用。
+在 Windows 上使用 Apple 风格 Emoji，可确认原生时先备份；无可信备份时也可确认后替换，恢复功能仅在备份有效时可用。面向 Windows 10/11 x64，中文界面、解压即用。
 
-v1.3.0 还提供离线增强表情面板：按 **Win + .** 搜索、选择和输入 Emoji 18.0，支持中英文搜索、分类和最近使用。字体管理与面板均已更新界面，继续使用 Windows 自带的 WPF / WinForms。
+同时提供离线增强表情面板：按 **Win + .** 搜索、选择和输入 Emoji 18.0，支持中英文搜索、分类和最近使用。字体管理与面板均已更新界面，继续使用 Windows 自带的 WPF / WinForms。
 
 ## 表情效果对比
 
@@ -12,17 +12,17 @@ v1.3.0 还提供离线增强表情面板：按 **Win + .** 搜索、选择和输
 
 两行使用相同字符和字号，分别从 Windows 11 23H2 的原生 **Segoe UI Emoji** 与本项目固定版本的 **Apple Emoji** 字体渲染，没有重新绘制图案。Windows 版本、应用和字体引擎会影响实际显示；以上不代表所有 Windows 设备的外观。[图片来源与校验信息](docs/images/windows-vs-apple.json)
 
-## 下载 v1.3.0 预览版
+## 下载 v1.3.1 预览版
 
-从 [GitHub Release](https://github.com/shilittle/AppleEmojiSwitcher/releases/tag/v1.3.0) 下载并解压。每个 ZIP 都提供对应的 `.sha256` 校验文件。
+从 [GitHub Release](https://github.com/shilittle/AppleEmojiSwitcher/releases/tag/v1.3.1) 下载并解压。每个 ZIP 都提供对应的 `.sha256` 校验文件。
 
 | 版本 | 适合的用途 | 启动 |
 | --- | --- | --- |
-| [GUI 完整版](https://github.com/shilittle/AppleEmojiSwitcher/releases/download/v1.3.0/AppleEmojiSwitcher-1.3.0.zip) | 中文界面管理字体、补齐原生缺项、检查绘制效果，并包含增强面板 | `启动.vbs` |
-| [CLI 极简版](https://github.com/shilittle/AppleEmojiSwitcher/releases/download/v1.3.0/AppleEmojiSwitcher-CLI-1.3.0.zip) | 安装固定苹果原版字体及恢复；约 41 KiB，不需要 Python | `aes.cmd` |
-| [Panel 面板版](https://github.com/shilittle/AppleEmojiSwitcher/releases/download/v1.3.0/AppleEmojiSwitcher-Panel-1.3.0.zip) | 只使用离线表情搜索与输入，不改系统字体 | `表情面板.vbs` |
+| [GUI 完整版](https://github.com/shilittle/AppleEmojiSwitcher/releases/download/v1.3.1/AppleEmojiSwitcher-1.3.1.zip) | 中文界面管理字体、补齐原生缺项、检查绘制效果，并包含增强面板 | `启动.vbs` |
+| [CLI 极简版](https://github.com/shilittle/AppleEmojiSwitcher/releases/download/v1.3.1/AppleEmojiSwitcher-CLI-1.3.1.zip) | 安装固定苹果原版字体及恢复；小于 64 KiB，不需要 Python | `aes.cmd` |
+| [Panel 面板版](https://github.com/shilittle/AppleEmojiSwitcher/releases/download/v1.3.1/AppleEmojiSwitcher-Panel-1.3.1.zip) | 只使用离线表情搜索与输入，不改系统字体 | `表情面板.vbs` |
 
-GUI / CLI 包不内置字体，首次安装时按固定来源下载；GUI 另准备私有 Python 和构建依赖。面板包已内置目录和预览图片，使用时无需联网。完整变更见 [更新记录](CHANGELOG.md)。
+GUI / CLI 包不内置字体，首次安装时按固定来源下载；GUI 在执行原生补齐时另准备私有 Python 和构建依赖。面板包已内置目录和预览图片，使用时无需联网。完整变更见 [更新记录](CHANGELOG.md)。
 
 ## 不升级 Windows，使用最新表情面板
 
@@ -38,23 +38,25 @@ GUI / CLI 包不内置字体，首次安装时按固定来源下载；GUI 另准
 ## GUI 使用
 
 1. 解压完整发布包，双击 `启动.vbs`。
-2. 点击“一键替换”，等待资源检查、字体构建和 Windows 实际绘制检查完成。
+2. 点击“一键替换”。存在有效原生基线时执行字体构建与实际绘制检查；当前字体已被修改或无法确认原始状态时，阅读并确认警告后直接安装 Apple 原版字体。
 3. 在 UAC 提示中允许管理员操作；界面显示“待重启”后，保存工作并重启电脑。
 4. 重启后重新打开工具验证显示，并用随包的 `应用显示验收.html` 在 Edge、记事本和 Win＋句号输入后的正文中核对效果。
 
-工具不会自动重启。重启前可点击“取消待重启操作”；已经替换后可点击“恢复原生”，然后再次重启。恢复流程使用本机备份，可离线执行。
+工具不会自动重启。重启前可点击“取消待重启操作”；已经替换且原始备份校验有效时可点击“恢复原生”，然后再次重启。恢复流程使用本机备份，可离线执行。没有有效备份时按钮禁用，并明确提示无法由本程序恢复 Windows 原始字体。
 
 GUI 与 CLI 共用约 245 MiB 的字体缓存。缓存位于 `%LOCALAPPDATA%\AppleEmojiSwitcher\cache`，原始备份和事务资料位于 `%ProgramData%\AppleEmojiSwitcher`。工具不修改全局 Python、PATH 或系统代理。
 
-CLI 能恢复 GUI 已安装的字体，重复安装不会替换现有模式。切换完整／极简模式时，先恢复原生并重启。
+CLI 能恢复 GUI 已安装的字体，重复安装不会替换现有模式。存在有效备份时，切换完整／极简模式须先恢复原生并重启；没有有效备份时无法由本程序完成恢复步骤。
 
-如果旧版首次运行出现 `ExternalDrift`，更新后重新运行 `aes.cmd status`：v1.2.1 修复了原生字体注册为完整路径或可展开路径时的误报。若仍提示外部改动，请保留原始备份并提供完整状态输出；Windows 更新、其他字体工具改动或安装记录缺失需要按实际哈希判断，不能通过删除备份消除报错。
+当前字体被其他工具修改、原始状态无法确认或原始备份损坏时，“一键替换”仍可用。确认警告后跳过原始备份，状态记录为 `BackupSkipped` / `NoTrustedOriginalBackup`；不会覆盖已有备份，也不会把修改过的字体冒充原始备份。可确认原生时仍先尝试备份；若创建失败，仅在用户已确认允许跳过且事务能安全继续时替换。
+
+没有可信原生输入时，GUI 与 CLI 一样直接使用校验过的 Apple 原版字体，不进行原生补齐。待重启操作仍可取消。字体资源校验、管理员权限、事务目录保护、权限回退和日志继续保留。
 
 ## 兼容性说明
 
 GUI 使用 Apple 优先规则，补齐本机原生支持的缺项，检查 Unicode Emoji 17.0 的肤色、国旗、键帽、性别和 ZWJ 组合。CLI 直接使用上游原版字体，不进行这些加工。
 
-本机对英格兰、苏格兰、威尔士三面地区旗存在 Windows 布局差异，可能显示为黑旗。该局部差异只产生警告，默认不阻止替换。字体损坏、校验失败、备份失败或事务无法恢复时仍会停止。
+本机对英格兰、苏格兰、威尔士三面地区旗存在 Windows 布局差异，可能显示为黑旗。该局部差异只产生警告，默认不阻止替换。待安装字体损坏、资源校验失败或事务无法安全回退时仍会停止。单纯缺少可信原始备份不再阻止经确认的替换。
 
 应用自己附带的表情图片不受系统字体替换影响；不同应用的字体引擎也可能造成显示差异。详细数字、证据和限制见 [VALIDATION.md](VALIDATION.md)，固定来源见 [SOURCES.md](SOURCES.md)，第三方组件说明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 

@@ -37,7 +37,7 @@ Assert-True ($convertedRegistryPath -is [string]) 'PSObject-wrapped registry pat
 Assert-Equal $convertedRegistryPath $wrappedRegistryPath 'transaction JSON conversion preserves a registry path string exactly'
 
 function New-IsolatedCase {
-    param([switch]$FailStage, [switch]$FailQueue, [switch]$NativeMovePrefix, [switch]$TamperStage)
+    param([switch]$FailStage, [switch]$FailBackup, [switch]$FailQueue, [switch]$NativeMovePrefix, [switch]$TamperStage)
     $root = Join-Path ([System.IO.Path]::GetTempPath()) ("AppleEmojiSwitcher-Test-" + [guid]::NewGuid().ToString('N'))
     $targetDirectory = Join-Path $root 'fake-windows\Fonts'
     [void][System.IO.Directory]::CreateDirectory($targetDirectory)
@@ -60,6 +60,7 @@ function New-IsolatedCase {
         GrantTemporaryAccess = { param($path) $state.TempGrantCount++; return $state.Security[$path] }
         GrantSystemDeleteUntilReboot = { param($path) $original = $state.Security[$path]; $state.Security[$path] = 'O:BADG:BAD:(A;;SD;;;SY)'; return $original }
         GetFontRegistry = { return @{ Path = 'HKLM:\\test-fonts'; Name = 'Segoe UI Emoji (TrueType)'; Exists = $true; Value = 'seguiemj.ttf'; Kind = 'String' } }
+        GetMicrosoftFontSignature = { param($environment) return @{ Accepted = $true; Status = 'Valid'; SignatureType = 'Catalog'; Subject = 'CN=Microsoft Windows, O=Microsoft Corporation' } }
         GetMicrosoftSourceIdentity = { param($environment) return @{ Accepted = $true; Hash = $originalHash; Sddl = 'O:BADG:BAD:(A;;FA;;;BA)'; Registry = @{ Path = 'HKLM:\\test-fonts'; Name = 'Segoe UI Emoji (TrueType)'; Exists = $true; Value = 'seguiemj.ttf'; Kind = 'String' }; Build = $environment.Build; WindowsVersion = $environment.WindowsVersion } }
         GetPendingEntries = { return @($state.Pending) }
         SetPendingEntries = { param($entries) $state.Pending = @($entries) }
@@ -81,6 +82,7 @@ function New-IsolatedCase {
         IsFinalizerRegistered = { param($taskName) return ($state.FinalizerTask -eq $taskName) }
         CopyFile = {
             param($sourcePath, $destinationPath)
+            if ($FailBackup -and $destinationPath -match '[\\/]backup[\\/]') { throw 'injected original-backup copy failure' }
             if ($FailStage -and $destinationPath -match '[\\/]stage[\\/]') { throw 'injected stage copy failure' }
             Copy-Item -LiteralPath $sourcePath -Destination $destinationPath -ErrorAction Stop
             if ($TamperStage -and $destinationPath -match '[\\/]stage[\\/]') {
@@ -139,6 +141,8 @@ try {
     Assert-Equal $case.State.Pending[1] 'C:\\unrelated-new.tmp' 'first unrelated destination is retained'
     Assert-Equal $case.State.Pending[2] 'C:\\delete-me.tmp' 'unrelated deletion source is retained'
     Assert-Equal $case.State.Pending[3] '' 'unrelated deletion destination is retained'
+    $trustedBackupJournal = Get-Content -Raw -LiteralPath (Join-Path $case.Backend.Root 'journal.json') | ConvertFrom-Json
+    Assert-Equal $trustedBackupJournal.backupStatus 'TrustedOriginalBackup' 'journal records a successfully created trusted original backup'
 
     # Windows records delayed replacement pairs as *1\\??\\source and
     # *1!\\??\\destination.  Queue verification and cancellation must
@@ -227,6 +231,50 @@ try {
     $afterInstallCancel = Get-AesSystemState
     Assert-Equal $afterInstallCancel.Status 'OriginalWithBackup' 'cancelled install returns to the verified original instead of drift'
 
+    # A native source whose backup copy fails remains untouched unless the
+    # caller explicitly chooses the no-backup path.  The failed first attempt
+    # removes any journal/partial backup and restores the captured target ACL.
+    $backupFailCase = New-IsolatedCase -FailBackup; $cases.Add($backupFailCase); Use-IsolatedCase $backupFailCase
+    $backupConsent = Install-AesFont -FontPath $backupFailCase.Source -ReportPath $backupFailCase.Coverage
+    Assert-Equal $backupConsent.Status 'ConfirmationRequired' 'native backup failure requires explicit consent'
+    Assert-Equal $backupFailCase.State.QueueCount 0 'backup-consent refusal never queues a replacement'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $backupFailCase.Backend.Root 'backup\seguiemj.ttf'))) 'failed native backup leaves no backup bytes'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $backupFailCase.Backend.Root 'backup\original.json'))) 'failed native backup leaves no backup metadata'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $backupFailCase.Backend.Root 'journal.json'))) 'backup-consent refusal cleans its journal'
+    Assert-Equal $backupFailCase.State.Security[$backupFailCase.Target] 'O:BADG:BAD:(A;;FA;;;BA)' 'backup failure restores the captured target ACL'
+    $backupSkipPending = Install-AesFont -FontPath $backupFailCase.Source -ReportPath $backupFailCase.Coverage -AllowNoOriginalBackup
+    Assert-Equal $backupSkipPending.Status 'PendingInstall' 'explicit consent continues after native backup failure'
+    Assert-True (-not $backupSkipPending.BackupValid) 'no-backup pending install has no valid original backup'
+    Assert-Equal $backupSkipPending.BackupStatus 'BackupSkipped' 'no-backup pending install records BackupSkipped'
+    $backupSkipJournal = Get-Content -Raw -LiteralPath (Join-Path $backupFailCase.Backend.Root 'journal.json') | ConvertFrom-Json
+    Assert-Equal $backupSkipJournal.backupStatus 'BackupSkipped' 'journal persists the skipped-backup state'
+    Assert-True ([string]$backupSkipJournal.transactionSddl -ne '') 'journal persists the live transaction ACL'
+    $backupSkipCancel = Undo-AesPendingOperation
+    Assert-Equal $backupSkipCancel.Status 'Cancelled' 'no-backup pending install can be cancelled safely'
+    $afterBackupSkipCancel = Get-AesSystemState
+    Assert-Equal $afterBackupSkipCancel.Status 'Original' 'cancelled no-backup install returns to the still-verifiable native source'
+    Assert-Equal $afterBackupSkipCancel.BackupStatus 'BackupSkipped' 'cancelled no-backup install retains backup-skipped evidence'
+
+    # A completed no-backup installation verifies the exact installed bytes and
+    # the captured transaction ACL without claiming a restorable original.
+    $skipVerifyCase = New-IsolatedCase -FailBackup; $cases.Add($skipVerifyCase); Use-IsolatedCase $skipVerifyCase
+    $skipVerifyPending = Install-AesFont -FontPath $skipVerifyCase.Source -ReportPath $skipVerifyCase.Coverage -AllowNoOriginalBackup
+    Assert-Equal $skipVerifyPending.Status 'PendingInstall' 'verification fixture queues a no-backup install'
+    $skipVerifyJournal = Get-Content -Raw -LiteralPath (Join-Path $skipVerifyCase.Backend.Root 'journal.json') | ConvertFrom-Json
+    $skipVerifyCase.State.Pending = @($skipVerifyCase.State.Pending[0..3])
+    Copy-Item -LiteralPath $skipVerifyCase.Source -Destination $skipVerifyCase.Target -Force
+    $skipVerifyCase.State.Security[$skipVerifyCase.Target] = [string]$skipVerifyJournal.transactionSddl
+    Remove-Item -LiteralPath $skipVerifyJournal.stagePath -Force
+    Remove-Item -LiteralPath $skipVerifyJournal.anchorPath -Force
+    $skipVerifyCase.State.FinalizerTask = $null
+    Remove-Item -LiteralPath (Join-Path $skipVerifyCase.Backend.Root 'journal.json') -Force
+    @{ schemaVersion = 1; status = 'Installed'; installedOutputHash = (Get-TestHash $skipVerifyCase.Source); installationMode = 'Built'; backupStatus = 'BackupSkipped'; backupReason = 'injected backup failure'; transactionSddl = $skipVerifyJournal.transactionSddl } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $skipVerifyCase.Backend.Root 'state.json') -Encoding utf8
+    $skipVerify = Verify-AesInstallation
+    Assert-True $skipVerify.VerificationPassed 'no-backup install verifies output bytes and captured transaction ACL'
+    Assert-True ($skipVerify.VerificationReason -match 'no Windows-original backup') 'no-backup verification describes its restoration limit'
+    Assert-True ((Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\lib\Finalize-Transaction.ps1')) -match 'backupStatus') 'startup finalizer persists skipped-backup state'
+    Assert-True ((Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\lib\Finalize-Transaction.ps1')) -match 'Assert-FinalizerAnchorPath') 'startup finalizer permits the protected owned anchor without trusting its inherited ACL'
+
     # On a first run, Windows may register the system font with an exact
     # absolute String path or an ExpandString path.  Both are equivalent to the
     # normal bare filename, while foreign targets and unsupported registry kinds
@@ -268,10 +316,10 @@ try {
     $foreignRegistryCase.Backend.GetFontRegistry = { return @{ Path = 'HKLM:\test-fonts'; Name = 'Segoe UI Emoji (TrueType)'; Exists = $true; Value = 'C:\foreign\seguiemj.ttf'; Kind = 'String' } }
     Use-IsolatedCase $foreignRegistryCase
     $foreignRegistryState = Get-AesSystemState
-    Assert-Equal $foreignRegistryState.Status 'ExternalDrift' 'foreign registry path remains external drift'
+    Assert-Equal $foreignRegistryState.Status 'NoTrustedOriginalBackup' 'foreign registry path reports a no-trusted-backup warning state'
     Assert-Equal $foreignRegistryState.DiagnosticCode 'NativeRegistrationMismatch' 'foreign registry path receives a specific read-only diagnostic'
     $foreignRegistryInstall = Install-AesFont -FontPath $foreignRegistryCase.Source -ReportPath $foreignRegistryCase.Coverage
-    Assert-Equal $foreignRegistryInstall.Status 'Failed' 'foreign registry path cannot be accepted as a first-install baseline'
+    Assert-Equal $foreignRegistryInstall.Status 'ConfirmationRequired' 'foreign registry path requires explicit no-backup consent'
     Assert-Equal $foreignRegistryCase.State.QueueCount 0 'foreign registry path never queues a replacement'
 
     foreach ($driveRelativeValue in @('C:seguiemj.ttf', '\Windows\Fonts\seguiemj.ttf')) {
@@ -282,7 +330,7 @@ try {
         $driveRelativeCase.Backend.GetFontRegistry = { return @{ Path = 'HKLM:\test-fonts'; Name = 'Segoe UI Emoji (TrueType)'; Exists = $true; Value = $registryValue; Kind = 'String' } }.GetNewClosure()
         Use-IsolatedCase $driveRelativeCase
         $driveRelativeState = Get-AesSystemState
-        Assert-Equal $driveRelativeState.Status 'ExternalDrift' "non-fully-qualified registry path '$driveRelativeValue' remains external drift"
+        Assert-Equal $driveRelativeState.Status 'NoTrustedOriginalBackup' "non-fully-qualified registry path '$driveRelativeValue' requires no-backup consent"
         Assert-Equal $driveRelativeState.DiagnosticCode 'NativeRegistrationMismatch' "non-fully-qualified registry path '$driveRelativeValue' receives a registration diagnostic"
     }
 
@@ -292,7 +340,7 @@ try {
     $badKindCase.Backend.GetFontRegistry = { return @{ Path = 'HKLM:\test-fonts'; Name = 'Segoe UI Emoji (TrueType)'; Exists = $true; Value = 'seguiemj.ttf'; Kind = 'MultiString' } }
     Use-IsolatedCase $badKindCase
     $badKindState = Get-AesSystemState
-    Assert-Equal $badKindState.Status 'ExternalDrift' 'unsupported registry kind remains external drift'
+    Assert-Equal $badKindState.Status 'NoTrustedOriginalBackup' 'unsupported registry kind requires no-backup consent'
     Assert-Equal $badKindState.DiagnosticCode 'NativeRegistrationMismatch' 'unsupported registry kind receives a specific diagnostic'
 
     $ownerCase = New-IsolatedCase; $cases.Add($ownerCase)
@@ -300,7 +348,7 @@ try {
     $ownerCase.Backend.GetSecurity = { param($path) return 'O:BAG:SYD:PAI(A;;FA;;;SY)' }
     Use-IsolatedCase $ownerCase
     $ownerState = Get-AesSystemState
-    Assert-Equal $ownerState.Status 'ExternalDrift' 'non-TrustedInstaller source remains external drift'
+    Assert-Equal $ownerState.Status 'NoTrustedOriginalBackup' 'non-TrustedInstaller source requires no-backup consent'
     Assert-Equal $ownerState.DiagnosticCode 'NativeOwnerUnrecognized' 'non-TrustedInstaller source receives a specific diagnostic'
 
     $ownerPrefixCase = New-IsolatedCase; $cases.Add($ownerPrefixCase)
@@ -308,22 +356,76 @@ try {
     $ownerPrefixCase.Backend.GetSecurity = { param($path) return 'O:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464-999G:SYD:PAI(A;;FA;;;SY)' }
     Use-IsolatedCase $ownerPrefixCase
     $ownerPrefixState = Get-AesSystemState
-    Assert-Equal $ownerPrefixState.Status 'ExternalDrift' 'TrustedInstaller SID prefix with an extra subauthority remains external drift'
+    Assert-Equal $ownerPrefixState.Status 'NoTrustedOriginalBackup' 'TrustedInstaller SID prefix with an extra subauthority requires no-backup consent'
     Assert-Equal $ownerPrefixState.DiagnosticCode 'NativeOwnerUnrecognized' 'TrustedInstaller SID prefix with an extra subauthority is not accepted'
 
+    # Owner plus registry mapping alone is not enough to bless altered bytes as
+    # a Windows-original backup source.  A missing Microsoft catalog signature
+    # takes the explicit no-backup confirmation path instead.
+    $unsignedCase = New-IsolatedCase; $cases.Add($unsignedCase)
+    $unsignedCase.Backend.Remove('GetMicrosoftSourceIdentity')
+    $unsignedCase.Backend.GetSecurity = { param($path) return 'O:TIG:SYD:PAI(A;;FA;;;SY)' }
+    $unsignedCase.Backend.GetMicrosoftFontSignature = { param($environment) return @{ Accepted = $false; Status = 'NotSigned'; SignatureType = ''; Subject = '' } }
+    Use-IsolatedCase $unsignedCase
+    $unsignedState = Get-AesSystemState
+    Assert-Equal $unsignedState.Status 'NoTrustedOriginalBackup' 'TI ownership and mapping without Microsoft signature are not trusted as a new baseline'
+    $unsignedInstall = Install-AesFont -FontPath $unsignedCase.Source -ReportPath $unsignedCase.Coverage
+    Assert-Equal $unsignedInstall.Status 'ConfirmationRequired' 'unsigned native-looking source requires explicit no-backup consent'
+
+    # A corrupt or interrupted journal must never be overwritten by a new
+    # install request, even when the caller consents to skip the backup.
+    $journalCorruptCase = New-IsolatedCase; $cases.Add($journalCorruptCase); Use-IsolatedCase $journalCorruptCase
+    [void][System.IO.Directory]::CreateDirectory($journalCorruptCase.Backend.Root)
+    [System.IO.File]::WriteAllText((Join-Path $journalCorruptCase.Backend.Root 'journal.json'), '{not json')
+    $journalCorrupt = Install-AesFont -FontPath $journalCorruptCase.Source -ReportPath $journalCorruptCase.Coverage -AllowNoOriginalBackup
+    Assert-Equal $journalCorrupt.Status 'Failed' 'corrupt journal blocks a new replacement'
+    Assert-Equal $journalCorruptCase.State.QueueCount 0 'corrupt journal does not queue replacement'
+    Assert-Equal (Get-Content -Raw -LiteralPath (Join-Path $journalCorruptCase.Backend.Root 'journal.json')) '{not json' 'corrupt journal is preserved for recovery'
+
+    # Finalizers intentionally retain journal.json as audit evidence.  A
+    # matching finalized state with no pair/anchor/task is completed evidence,
+    # not an interrupted transaction that blocks restore/reinstall or masks a
+    # later external change.
+    $completedJournalCase = New-IsolatedCase; $cases.Add($completedJournalCase); Use-IsolatedCase $completedJournalCase
+    $completedBackup = Join-Path $completedJournalCase.Backend.Root 'backup'; [void][System.IO.Directory]::CreateDirectory($completedBackup)
+    Copy-Item -LiteralPath $completedJournalCase.Target -Destination (Join-Path $completedBackup 'seguiemj.ttf')
+    @{ schemaVersion = 1; originalHash = $completedJournalCase.OriginalHash; originalSddl = 'O:BADG:BAD:(A;;FA;;;BA)'; originalOwnerAndAclSddl = 'O:BADG:BAD:(A;;FA;;;BA)'; fontRegistry = @{ Exists = $true }; targetPath = $completedJournalCase.Target; build = 22631 } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $completedBackup 'original.json') -Encoding utf8
+    $completedOperation = 'c' * 32
+    @{ schemaVersion = 1; status = 'Original'; installationMode = 'Original'; operationId = $completedOperation; finalizedUtc = [DateTime]::UtcNow.ToString('o'); backupStatus = 'TrustedOriginalBackup'; transactionSddl = 'O:BADG:BAD:(A;;FA;;;BA)'; outputSddl = 'O:BADG:BAD:(A;;FA;;;BA)' } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $completedJournalCase.Backend.Root 'state.json') -Encoding utf8
+    @{ schemaVersion = 1; operationId = $completedOperation; operation = 'Restore'; targetPath = $completedJournalCase.Target; stagePath = (Join-Path $completedJournalCase.Backend.Root ('stage\seguiemj.' + $completedOperation + '.ttf')); pendingOutputHash = $completedJournalCase.OriginalHash; finalizerTaskName = $null; anchorPath = (Join-Path $completedJournalCase.Backend.Root ('anchor\old-inode.' + $completedOperation + '.ttf')) } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $completedJournalCase.Backend.Root 'journal.json') -Encoding utf8
+    Assert-Equal (Get-AesSystemState).Status 'OriginalWithBackup' 'completed restore journal does not block native state recognition'
+    $completedReinstall = Install-AesFont -FontPath $completedJournalCase.Source -ReportPath $completedJournalCase.Coverage
+    Assert-Equal $completedReinstall.Status 'PendingInstall' 'completed restore journal permits a new install'
+
+    $completedDriftCase = New-IsolatedCase; $cases.Add($completedDriftCase); Use-IsolatedCase $completedDriftCase
+    $completedDriftBackup = Join-Path $completedDriftCase.Backend.Root 'backup'; [void][System.IO.Directory]::CreateDirectory($completedDriftBackup)
+    Copy-Item -LiteralPath $completedDriftCase.Target -Destination (Join-Path $completedDriftBackup 'seguiemj.ttf')
+    @{ schemaVersion = 1; originalHash = $completedDriftCase.OriginalHash; originalSddl = 'O:BADG:BAD:(A;;FA;;;BA)'; originalOwnerAndAclSddl = 'O:BADG:BAD:(A;;FA;;;BA)'; fontRegistry = @{ Exists = $true }; targetPath = $completedDriftCase.Target; build = 22631 } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $completedDriftBackup 'original.json') -Encoding utf8
+    $completedDriftOperation = 'd' * 32
+    @{ schemaVersion = 1; status = 'Installed'; installationMode = 'Pinned'; installedOutputHash = (Get-TestHash $completedDriftCase.Source); operationId = $completedDriftOperation; finalizedUtc = [DateTime]::UtcNow.ToString('o'); backupStatus = 'TrustedOriginalBackup'; transactionSddl = 'O:BADG:BAD:(A;;FA;;;BA)'; outputSddl = 'O:BADG:BAD:(A;;FA;;;BA)' } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $completedDriftCase.Backend.Root 'state.json') -Encoding utf8
+    @{ schemaVersion = 1; operationId = $completedDriftOperation; operation = 'Install'; targetPath = $completedDriftCase.Target; stagePath = (Join-Path $completedDriftCase.Backend.Root ('stage\seguiemj.' + $completedDriftOperation + '.ttf')); pendingOutputHash = (Get-TestHash $completedDriftCase.Source); finalizerTaskName = $null; anchorPath = (Join-Path $completedDriftCase.Backend.Root ('anchor\old-inode.' + $completedDriftOperation + '.ttf')) } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $completedDriftCase.Backend.Root 'journal.json') -Encoding utf8
+    [System.IO.File]::WriteAllBytes($completedDriftCase.Target, [System.Text.Encoding]::UTF8.GetBytes('external post-finalizer drift'))
+    $completedDrift = Get-AesSystemState
+    Assert-Equal $completedDrift.Status 'ExternalDrift' 'completed install journal does not hide later external drift'
+    try {
+        Set-TestPinnedIdentity $completedDriftCase
+        $completedDriftInstall = Install-AesFont -FontPath $completedDriftCase.Source -PinnedApple
+        Assert-Equal $completedDriftInstall.Status 'PendingInstall' 'external drift after a completed journal remains replaceable with its valid backup'
+    } finally { Reset-TestPinnedIdentity }
+
     # A fixed Apple file or a recorded prior output without a backup is never
-    # permitted to become a new native baseline, even if it retains the original
-    # descriptor and mapping after ProgramData was removed.
+    # permitted to become a native baseline.  It remains Installed when its
+    # own transaction record matches, so a second request cannot requeue it.
     $recordWithoutBackupCase = New-IsolatedCase; $cases.Add($recordWithoutBackupCase)
     Copy-Item -LiteralPath $recordWithoutBackupCase.Source -Destination $recordWithoutBackupCase.Target -Force
     [void][System.IO.Directory]::CreateDirectory($recordWithoutBackupCase.Backend.Root)
     @{ schemaVersion = 1; status = 'Installed'; installedOutputHash = (Get-TestHash $recordWithoutBackupCase.Source) } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $recordWithoutBackupCase.Backend.Root 'state.json') -Encoding utf8
     Use-IsolatedCase $recordWithoutBackupCase
     $recordWithoutBackupState = Get-AesSystemState
-    Assert-Equal $recordWithoutBackupState.Status 'ExternalDrift' 'recorded output without an original backup is not accepted as native'
-    Assert-Equal $recordWithoutBackupState.DiagnosticCode 'MissingOriginalBackup' 'recorded output without a backup identifies the missing evidence'
+    Assert-Equal $recordWithoutBackupState.Status 'Installed' 'recorded output without an original backup is not accepted as native but remains installed'
+    Assert-True (-not $recordWithoutBackupState.BackupValid) 'recorded output without a backup exposes no valid backup'
     $recordWithoutBackupInstall = Install-AesFont -FontPath $recordWithoutBackupCase.Source -ReportPath $recordWithoutBackupCase.Coverage
-    Assert-Equal $recordWithoutBackupInstall.Status 'Failed' 'recorded output without a backup cannot be reinstalled as native'
+    Assert-Equal $recordWithoutBackupInstall.Status 'Installed' 'recorded output without a backup is not queued again'
     Assert-Equal $recordWithoutBackupCase.State.QueueCount 0 'recorded output without a backup never queues a replacement'
 
     $pinnedWithoutBackupCase = New-IsolatedCase; $cases.Add($pinnedWithoutBackupCase)
@@ -332,21 +434,28 @@ try {
         Copy-Item -LiteralPath $pinnedWithoutBackupCase.Source -Destination $pinnedWithoutBackupCase.Target -Force
         Use-IsolatedCase $pinnedWithoutBackupCase
         $pinnedWithoutBackupState = Get-AesSystemState
-        Assert-Equal $pinnedWithoutBackupState.Status 'ExternalDrift' 'known pinned Apple bytes without an original backup are not accepted as native'
+        Assert-Equal $pinnedWithoutBackupState.Status 'NoTrustedOriginalBackup' 'known pinned Apple bytes without an original backup are not accepted as native'
         Assert-Equal $pinnedWithoutBackupState.DiagnosticCode 'MissingOriginalBackup' 'known pinned Apple bytes identify the missing original backup'
         $pinnedWithoutBackupInstall = Install-AesFont -FontPath $pinnedWithoutBackupCase.Source -PinnedApple
-        Assert-Equal $pinnedWithoutBackupInstall.Status 'Failed' 'known pinned Apple bytes without a backup cannot be reinstalled as native'
-        Assert-Equal $pinnedWithoutBackupCase.State.QueueCount 0 'known pinned Apple bytes without a backup never queue a replacement'
+        Assert-Equal $pinnedWithoutBackupInstall.Status 'ConfirmationRequired' 'known pinned Apple bytes without a backup requires explicit consent'
+        $pinnedWithoutBackupOptIn = Install-AesFont -FontPath $pinnedWithoutBackupCase.Source -PinnedApple -AllowNoOriginalBackup
+        Assert-Equal $pinnedWithoutBackupOptIn.Status 'PendingInstall' 'known pinned Apple bytes can be replaced after explicit consent'
+        Assert-Equal $pinnedWithoutBackupCase.State.QueueCount 1 'known pinned Apple bytes queue exactly once after consent'
     } finally { Reset-TestPinnedIdentity }
 
-    # A corrupt backup is a hard stop; it must not queue a new operation.
+    # A corrupt backup is preserved, never overwritten, and only permits a
+    # replacement after explicit consent to continue without an original.
     $case = New-IsolatedCase; $cases.Add($case); Use-IsolatedCase $case
     [void][System.IO.Directory]::CreateDirectory((Join-Path $case.Backend.Root 'backup'))
     [System.IO.File]::WriteAllText((Join-Path $case.Backend.Root 'backup\\original.json'), '{not json')
     [System.IO.File]::WriteAllText((Join-Path $case.Backend.Root 'backup\\seguiemj.ttf'), 'wrong backup bytes')
     $corrupt = Install-AesFont -FontPath $case.Source -ReportPath $case.Coverage
-    Assert-Equal $corrupt.Status 'Failed' 'corrupt backup prevents install'
+    Assert-Equal $corrupt.Status 'ConfirmationRequired' 'corrupt backup requires explicit no-backup consent'
     Assert-Equal $case.State.QueueCount 0 'corrupt backup never queues replacement'
+    $corruptOptIn = Install-AesFont -FontPath $case.Source -ReportPath $case.Coverage -AllowNoOriginalBackup
+    Assert-Equal $corruptOptIn.Status 'PendingInstall' 'corrupt backup can be skipped after consent'
+    Assert-Equal $corruptOptIn.BackupStatus 'BackupSkipped' 'corrupt backup skip state is reported'
+    Assert-Equal (Get-Content -Raw -LiteralPath (Join-Path $case.Backend.Root 'backup\original.json')) '{not json' 'corrupt backup metadata is preserved'
 
     # A pre-created untrusted ProgramData transaction root is never tightened
     # and reused.  The privileged operation fails before any queue/ACL action.
@@ -443,6 +552,7 @@ try {
     $case.Backend.Remove('GetMicrosoftSourceIdentity')
     $case.Backend.GetSecurity = { param($path) return 'O:TIG:SYD:PAI(A;;FA;;;SY)' }
     $case.Backend.GetFontRegistry = { return @{ Path = 'HKLM:\test-fonts'; Name = 'Segoe UI Emoji (TrueType)'; Exists = $true; Value = 'seguiemj.ttf'; Kind = 'String' } }
+    $case.State.Security[$case.Target] = 'O:TIG:SYD:PAI(A;;FA;;;SY)'
     Use-IsolatedCase $case
     $drift = Get-AesSystemState
     Assert-Equal $drift.Status 'ExternalDrift' 'external font is recognized as drift'
@@ -452,6 +562,56 @@ try {
     $restore = Restore-AesFont
     Assert-Equal $restore.Status 'Failed' 'restore refuses external drift'
     Assert-Equal $case.State.QueueCount 0 'external drift never queues restore'
+    try {
+        Set-TestPinnedIdentity $case
+        $driftInstall = Install-AesFont -FontPath $case.Source -PinnedApple
+        Assert-Equal $driftInstall.Status 'PendingInstall' 'external drift with a valid backup remains replaceable'
+        Assert-Equal $driftInstall.BackupStatus 'TrustedOriginalBackup' 'external drift retains the trusted original backup'
+        $driftJournal = Get-Content -Raw -LiteralPath (Join-Path $case.Backend.Root 'journal.json') | ConvertFrom-Json
+        Assert-Equal $driftJournal.transactionSddl 'O:TIG:SYD:PAI(A;;FA;;;SY)' 'external drift captures the current target ACL separately from the backup ACL'
+        Assert-Equal $driftJournal.outputSddl 'O:TIG:SYD:PAI(A;;FA;;;SY)' 'external drift install keeps the current ACL on its replacement output'
+        Assert-Equal (Get-TestHash (Join-Path $case.Backend.Root 'backup\seguiemj.ttf')) $case.OriginalHash 'external drift never overwrites the trusted original backup'
+
+        # Model the completed boot move, then prove restore stages the native
+        # backup with its own ACL while a cancelled restore returns the live
+        # pre-restore ACL.  This distinguishes old-inode rollback from the
+        # descriptor intended for restored Windows-native output.
+        $case.State.Pending = @($case.State.Pending[0..3])
+        Copy-Item -LiteralPath $case.Source -Destination $case.Target -Force
+        $case.State.Security[$case.Target] = $driftJournal.outputSddl
+        Remove-Item -LiteralPath $driftJournal.stagePath -Force
+        Remove-Item -LiteralPath $driftJournal.anchorPath -Force
+        $case.State.FinalizerTask = $null
+        Remove-Item -LiteralPath (Join-Path $case.Backend.Root 'journal.json') -Force
+        @{ schemaVersion = 1; status = 'Installed'; installedOutputHash = (Get-TestHash $case.Source); installationMode = 'Pinned'; backupStatus = 'TrustedOriginalBackup'; transactionSddl = $driftJournal.transactionSddl; outputSddl = $driftJournal.outputSddl } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $case.Backend.Root 'state.json') -Encoding utf8
+        $restoreAfterDrift = Restore-AesFont
+        Assert-Equal $restoreAfterDrift.Status 'PendingRestore' 'valid backup restores after an external-drift install'
+        $restoreDriftJournal = Get-Content -Raw -LiteralPath (Join-Path $case.Backend.Root 'journal.json') | ConvertFrom-Json
+        Assert-Equal $restoreDriftJournal.transactionSddl 'O:TIG:SYD:PAI(A;;FA;;;SY)' 'restore preserves the current Apple target ACL for cancellation'
+        Assert-Equal $restoreDriftJournal.outputSddl 'O:BADG:BAD:(A;;FA;;;BA)' 'restore stages the original backup ACL for final native output'
+        Assert-Equal $case.State.Security[$restoreDriftJournal.stagePath] 'O:BADG:BAD:(A;;FA;;;BA)' 'restore stage inherits the original backup ACL'
+        $restoreDriftCancel = Undo-AesPendingOperation
+        Assert-Equal $restoreDriftCancel.Status 'Cancelled' 'external-drift restore cancellation succeeds'
+        Assert-Equal $case.State.Security[$case.Target] 'O:TIG:SYD:PAI(A;;FA;;;SY)' 'cancelled restore returns the current Apple target ACL'
+        $cancelledRestoreVerification = Verify-AesInstallation
+        Assert-True $cancelledRestoreVerification.VerificationPassed 'cancelled restore verifies the still-installed Apple bytes against the restored live ACL'
+
+        $restoreApplied = Restore-AesFont
+        Assert-Equal $restoreApplied.Status 'PendingRestore' 'restore can be requeued after cancellation'
+        $restoreAppliedJournal = Get-Content -Raw -LiteralPath (Join-Path $case.Backend.Root 'journal.json') | ConvertFrom-Json
+        $case.State.Pending = @($case.State.Pending[0..3])
+        Copy-Item -LiteralPath (Join-Path $case.Backend.Root 'backup\seguiemj.ttf') -Destination $case.Target -Force
+        $case.State.Security[$case.Target] = $restoreAppliedJournal.outputSddl
+        Remove-Item -LiteralPath $restoreAppliedJournal.stagePath -Force
+        Remove-Item -LiteralPath $restoreAppliedJournal.anchorPath -Force
+        $case.State.FinalizerTask = $null
+        $driftSecurity = $case.State
+        $case.Backend.GetSecurity = { param($path) if ($driftSecurity.Security.ContainsKey($path)) { return $driftSecurity.Security[$path] }; return 'O:BADG:BAD:(A;;FA;;;BA)' }.GetNewClosure()
+        Remove-Item -LiteralPath (Join-Path $case.Backend.Root 'journal.json') -Force
+        @{ schemaVersion = 1; status = 'Original'; installationMode = 'Original'; backupStatus = 'TrustedOriginalBackup'; transactionSddl = $restoreAppliedJournal.transactionSddl; outputSddl = $restoreAppliedJournal.outputSddl } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $case.Backend.Root 'state.json') -Encoding utf8
+        $restoredDriftVerification = Verify-AesInstallation
+        Assert-True $restoredDriftVerification.VerificationPassed ('completed restore returns native bytes and the original backup ACL: ' + $restoredDriftVerification.VerificationReason)
+    } finally { Reset-TestPinnedIdentity }
 
     $missingRecordCase = New-IsolatedCase; $cases.Add($missingRecordCase); Use-IsolatedCase $missingRecordCase
     $backupDirectory = Join-Path $missingRecordCase.Backend.Root 'backup'; [void][System.IO.Directory]::CreateDirectory($backupDirectory)
@@ -465,7 +625,7 @@ try {
     $missingFontCase = New-IsolatedCase; $cases.Add($missingFontCase); Use-IsolatedCase $missingFontCase
     Remove-Item -LiteralPath $missingFontCase.Target -Force
     $missingFont = Get-AesSystemState
-    Assert-Equal $missingFont.Status 'ExternalDrift' 'missing target remains external drift'
+    Assert-Equal $missingFont.Status 'NoTrustedOriginalBackup' 'missing target reports no-trusted-backup warning state'
     Assert-Equal $missingFont.DiagnosticCode 'FontMissing' 'missing target receives a specific diagnostic'
 
     # Verify-AesInstallation is read-only and checks the active bytes, the
