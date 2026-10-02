@@ -512,6 +512,50 @@ function Get-AesCacheArtifactPath {
     return (Join-Path $categoryPath $safeName)
 }
 
+function Get-AesResourceArtifact {
+    [CmdletBinding()]
+    param(
+        [string]$PackageRoot,
+        [Parameter(Mandatory = $true)][string]$CacheRoot,
+        [Parameter(Mandatory = $true)][ValidateSet('font', 'runtime', 'wheels', 'unicode')][string]$Category,
+        [Parameter(Mandatory = $true)]$Entry,
+        [scriptblock]$Progress,
+        [scriptblock]$Cancelled
+    )
+    if (Test-AesCancellation -Cancelled $Cancelled) { throw (New-Object System.OperationCanceledException('资源准备已取消。')) }
+    $name = Get-AesSafeFileName -Name ([string](Get-AesProperty $Entry 'filename'))
+    $sha = ([string](Get-AesProperty $Entry 'sha256')).ToLowerInvariant()
+    $size = Get-AesExpectedSize -Entry $Entry
+    if (-not [string]::IsNullOrWhiteSpace($PackageRoot)) {
+        $packagePath = [IO.Path]::GetFullPath($PackageRoot)
+        $markerPath = Join-Path $packagePath 'offline-resources.json'
+        $offline = Test-Path -LiteralPath $markerPath
+        if ($offline) {
+            $marker = Read-AesJson -Path $markerPath
+            if ($null -eq $marker -or (Get-AesProperty $marker 'schemaVersion') -ne 1 -or (Get-AesProperty $marker 'offline') -isnot [bool] -or -not (Get-AesProperty $marker 'offline')) {
+                throw '离线资源清单无效，请重新安装完整离线包。'
+            }
+        }
+        $resourceRoot = Join-Path $packagePath 'resources'
+        $categoryRoot = Join-Path $resourceRoot $Category
+        $bundled = Join-Path $categoryRoot $name
+        if ($offline -or (Test-Path -LiteralPath $bundled)) {
+            # Treat packaged resources as authoritative. Corruption or a missing
+            # offline payload must never silently start a network download.
+            foreach ($path in @($resourceRoot, $categoryRoot, $bundled)) {
+                if (-not (Test-Path -LiteralPath $path)) { throw ("离线资源缺失：{0}。请重新安装完整离线包。" -f $name) }
+                if (([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw ("离线资源不能使用重解析点：{0}" -f $name) }
+            }
+            if (-not (Test-AesArtifact -Path $bundled -Sha256 $sha -Size $size)) { throw ("离线资源校验失败：{0}。请重新安装完整离线包。" -f $name) }
+            if (Test-AesCancellation -Cancelled $Cancelled) { throw (New-Object System.OperationCanceledException('资源准备已取消。')) }
+            Invoke-AesProgress -Progress $Progress -Stage 'cache' -Percent 100 -Message ("使用已内置资源：{0}" -f $name)
+            return [IO.Path]::GetFullPath($bundled)
+        }
+    }
+    $cached = Get-AesCacheArtifactPath -CacheRoot $CacheRoot -Category $Category -FileName $name
+    return (Invoke-AesDownloadVerified -Uri ([string](Get-AesProperty $Entry 'url')) -Destination $cached -Sha256 $sha -Size $size -Progress $Progress -Cancelled $Cancelled)
+}
+
 function Initialize-AesFontResource {
     [CmdletBinding()]
     param(
@@ -527,11 +571,7 @@ function Initialize-AesFontResource {
     [IO.Directory]::CreateDirectory($cachePath) | Out-Null
     $font = Get-AesPinnedFontSpec -PackageRoot $packagePath
     if (Test-AesCancellation -Cancelled $Cancelled) { throw (New-Object System.OperationCanceledException('字体准备已取消。')) }
-    $fontName = [string](Get-AesProperty -InputObject $font -Name 'filename')
-    $fontSha = ([string](Get-AesProperty -InputObject $font -Name 'sha256')).ToLowerInvariant()
-    $fontSize = Get-AesExpectedSize -Entry $font
-    $fontPath = Get-AesCacheArtifactPath -CacheRoot $cachePath -Category 'font' -FileName $fontName
-    Invoke-AesDownloadVerified -Uri ([string](Get-AesProperty -InputObject $font -Name 'url')) -Destination $fontPath -Sha256 $fontSha -Size $fontSize -Progress $Progress -Cancelled $Cancelled | Out-Null
+    $fontPath = Get-AesResourceArtifact -PackageRoot $packagePath -CacheRoot $cachePath -Category 'font' -Entry $font -Progress $Progress -Cancelled $Cancelled
     Invoke-AesProgress -Progress $Progress -Stage 'ready' -Percent 100 -Message '苹果字体已通过校验。'
     return @{ AppleFont = [IO.Path]::GetFullPath($fontPath); CacheRoot = [IO.Path]::GetFullPath($cachePath) }
 }

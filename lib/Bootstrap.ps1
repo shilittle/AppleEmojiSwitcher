@@ -252,6 +252,7 @@ function Install-AesRuntime {
         [Parameter(Mandatory = $true)]$Lock,
         [Parameter(Mandatory = $true)][string]$RuntimeSha256,
         [Parameter(Mandatory = $true)][string]$CacheRoot,
+        [string]$PackageRoot,
         [scriptblock]$Progress,
         [scriptblock]$Cancelled
     )
@@ -290,9 +291,7 @@ function Install-AesRuntime {
             }
             $wheelName = [string](Get-AesProperty -InputObject $wheelEntry -Name 'filename')
             $wheelSha = ([string](Get-AesProperty -InputObject $wheelEntry -Name 'sha256')).ToLowerInvariant()
-            $wheelPath = Get-AesCacheArtifactPath -CacheRoot $CacheRoot -Category 'wheels' -FileName $wheelName
-            $wheelSize = Get-AesExpectedSize -Entry $wheelEntry
-            Invoke-AesDownloadVerified -Uri ([string](Get-AesProperty -InputObject $wheelEntry -Name 'url')) -Destination $wheelPath -Sha256 $wheelSha -Size $wheelSize -Progress $Progress -Cancelled $Cancelled | Out-Null
+            $wheelPath = Get-AesResourceArtifact -PackageRoot $PackageRoot -CacheRoot $CacheRoot -Category 'wheels' -Entry $wheelEntry -Progress $Progress -Cancelled $Cancelled
             Expand-AesZipArchive -ArchivePath $wheelPath -Destination $sitePackages
             $wheelRecords.Add([ordered]@{ Filename = $wheelName; Sha256 = $wheelSha })
             $wheelIndex++
@@ -355,6 +354,7 @@ function Install-AesUnicodeData {
     param(
         [Parameter(Mandatory = $true)]$Lock,
         [Parameter(Mandatory = $true)][string]$CacheRoot,
+        [string]$PackageRoot,
         [scriptblock]$Progress,
         [scriptblock]$Cancelled
     )
@@ -377,9 +377,7 @@ function Install-AesUnicodeData {
             }
             $name = [string](Get-AesProperty -InputObject $entry -Name 'filename')
             $sha = ([string](Get-AesProperty -InputObject $entry -Name 'sha256')).ToLowerInvariant()
-            $artifact = Get-AesCacheArtifactPath -CacheRoot $CacheRoot -Category 'unicode' -FileName $name
-            $size = Get-AesExpectedSize -Entry $entry
-            Invoke-AesDownloadVerified -Uri ([string](Get-AesProperty -InputObject $entry -Name 'url')) -Destination $artifact -Sha256 $sha -Size $size -Progress $Progress -Cancelled $Cancelled | Out-Null
+            $artifact = Get-AesResourceArtifact -PackageRoot $PackageRoot -CacheRoot $CacheRoot -Category 'unicode' -Entry $entry -Progress $Progress -Cancelled $Cancelled
 
             if ($name.ToLowerInvariant().EndsWith('.zip')) {
                 Expand-AesZipArchive -ArchivePath $artifact -Destination $staging
@@ -437,14 +435,11 @@ function Initialize-AesResources {
     }
 
     $runtimeEntry = Get-AesProperty -InputObject $lock -Name 'runtime'
-    $runtimeName = [string](Get-AesProperty -InputObject $runtimeEntry -Name 'filename')
     $runtimeSha = ([string](Get-AesProperty -InputObject $runtimeEntry -Name 'sha256')).ToLowerInvariant()
-    $runtimeArchive = Get-AesCacheArtifactPath -CacheRoot $cachePath -Category 'runtime' -FileName $runtimeName
-    $runtimeSize = Get-AesExpectedSize -Entry $runtimeEntry
-    Invoke-AesDownloadVerified -Uri ([string](Get-AesProperty -InputObject $runtimeEntry -Name 'url')) -Destination $runtimeArchive -Sha256 $runtimeSha -Size $runtimeSize -Progress $Progress -Cancelled $Cancelled | Out-Null
-    $python = Install-AesRuntime -RuntimeArchive $runtimeArchive -Lock $lock -RuntimeSha256 $runtimeSha -CacheRoot $cachePath -Progress $Progress -Cancelled $Cancelled
+    $runtimeArchive = Get-AesResourceArtifact -PackageRoot $packagePath -CacheRoot $cachePath -Category 'runtime' -Entry $runtimeEntry -Progress $Progress -Cancelled $Cancelled
+    $python = Install-AesRuntime -RuntimeArchive $runtimeArchive -Lock $lock -RuntimeSha256 $runtimeSha -CacheRoot $cachePath -PackageRoot $packagePath -Progress $Progress -Cancelled $Cancelled
 
-    $unicodeRoot = Install-AesUnicodeData -Lock $lock -CacheRoot $cachePath -Progress $Progress -Cancelled $Cancelled
+    $unicodeRoot = Install-AesUnicodeData -Lock $lock -CacheRoot $cachePath -PackageRoot $packagePath -Progress $Progress -Cancelled $Cancelled
 
     # Keep the GUI's font preparation on the same pinned, mutex-protected
     # path used by the lightweight CLI.  Runtime and Unicode remain GUI-only.

@@ -1,10 +1,10 @@
-# Emoji 18.0 增强面板 · v1.4.0
+# Emoji 18.0 增强面板 · v1.4.1
 
 不升级 Windows 即可使用完整 Emoji 18.0 选择目录。包含 3,963 项和离线彩色预览，支持中文、英文、Unicode 码位搜索，以及分类、最新、最近使用。
 
 ## 启动
 
-推荐下载单文件 `AppleEmojiPanel-1.4.0.exe`，双击即可打开，无需解压、安装 Python 或联网。也可以使用 ZIP，解压后双击 `表情面板.vbs`。运行期间 Win + . 和 Win + ; 打开增强面板；关闭面板窗口后留在托盘，托盘“退出”释放快捷键。
+推荐下载单文件 `AppleEmojiPanel-1.4.1.exe`，双击即可打开，无需解压、安装 Python 或联网。也可以使用 ZIP，解压后双击 `表情面板.vbs`。运行期间 Win + . 和 Win + ; 打开增强面板；关闭面板窗口后留在托盘，托盘“退出”释放快捷键。
 
 在目标输入框中按快捷键，选择表情后点击或按 Enter。程序将完整 Unicode 序列发送回原窗口，保留肤色、ZWJ 和变体选择符。Esc 收起面板；“复制”是显式操作，普通插入不读写剪贴板。
 
@@ -19,7 +19,7 @@
 | `panel.cmd disable` | 停止增强面板并取消登录启动 |
 | `panel.cmd uninstall` | 停用并移除面板文件 |
 
-单文件 EXE 同样支持 `enable`、`status --json`、`disable`、`uninstall` 命令，例如 `AppleEmojiPanel-1.4.0.exe enable`。启用登录启动会把程序复制到当前用户目录，此后可移动或删除下载的文件。
+单文件 EXE 同样支持 `enable`、`status --json`、`disable`、`uninstall` 命令，例如 `AppleEmojiPanel-1.4.1.exe enable`。启用登录启动会把程序复制到当前用户目录，此后可移动或删除下载的文件。
 
 `panel.cmd` 无参数显示中文菜单。完整字体 GUI 也提供启用、停用和状态按钮。无需管理员权限，无需重启。
 
@@ -33,4 +33,4 @@
 
 管理员应用可能拒绝普通权限程序发送的输入。焦点恢复失败时会提示错误，可显式复制后自行粘贴。系统安全桌面、游戏原始输入及特殊控件不在自动插入保证范围。
 
-结果见 `docs/PANEL-VALIDATION.md`，手工步骤见 `docs/PANEL-ACCEPTANCE.md`。源码中的历史原生扩展调查不参与当前构建。开发者见 [构建说明](https://github.com/shilittle/AppleEmojiSwitcher/blob/v1.4.0/docs/PANEL-BUILD.md)。
+结果见 `docs/PANEL-VALIDATION.md`，手工步骤见 `docs/PANEL-ACCEPTANCE.md`。源码中的历史原生扩展调查不参与当前构建。开发者见 [构建说明](https://github.com/shilittle/AppleEmojiSwitcher/blob/v1.4.1/docs/PANEL-BUILD.md)。

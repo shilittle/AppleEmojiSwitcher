@@ -12,27 +12,29 @@
 
 两行使用相同字符和字号，分别从 Windows 11 23H2 的原生 **Segoe UI Emoji** 与本项目固定版本的 **Apple Emoji** 字体渲染，没有重新绘制图案。Windows 版本、应用和字体引擎会影响实际显示；以上不代表所有 Windows 设备的外观。[图片来源与校验信息](docs/images/windows-vs-apple.json)
 
-## 下载 v1.4.0 预览版
+## 下载 v1.4.1 预览版
 
-从 [GitHub Release](https://github.com/shilittle/AppleEmojiSwitcher/releases/tag/v1.4.0) 下载并解压。每个 EXE / ZIP 都提供对应的 `.sha256` 校验文件。
+从 [GitHub Release](https://github.com/shilittle/AppleEmojiSwitcher/releases/tag/v1.4.1) 下载。安装包和单文件面板直接运行；ZIP 解压后使用。每个 EXE / ZIP 都提供对应的 `.sha256` 校验文件。
 
 | 版本 | 适合的用途 | 启动 |
 | --- | --- | --- |
-| [单文件 EXE（推荐）](https://github.com/shilittle/AppleEmojiSwitcher/releases/download/v1.4.0/AppleEmojiPanel-1.4.0.exe) | 只使用离线表情面板，全部目录和预览已内置 | 双击 EXE |
-| [GUI 运行包](https://github.com/shilittle/AppleEmojiSwitcher/releases/download/v1.4.0/AppleEmojiSwitcher-1.4.0.zip) | 中文界面管理字体、补齐原生缺项、检查绘制效果，并包含增强面板 | `启动.vbs` |
-| [CLI 极简版](https://github.com/shilittle/AppleEmojiSwitcher/releases/download/v1.4.0/AppleEmojiSwitcher-CLI-1.4.0.zip) | 安装固定苹果原版字体及恢复；小于 64 KiB，不需要 Python | `aes.cmd` |
-| [Panel 面板版](https://github.com/shilittle/AppleEmojiSwitcher/releases/download/v1.4.0/AppleEmojiSwitcher-Panel-1.4.0.zip) | 只使用离线表情搜索与输入，不改系统字体 | `表情面板.vbs` |
+| [离线安装包（内置 TTF）](https://github.com/shilittle/AppleEmojiSwitcher/releases/download/v1.4.1/AppleEmojiSwitcher-Offline-Setup-1.4.1.exe) | 内置 Apple Emoji TTF、Python、构建依赖及数据，准备资源无需下载 | 双击安装 EXE |
+| [离线便携包](https://github.com/shilittle/AppleEmojiSwitcher/releases/download/v1.4.1/AppleEmojiSwitcher-Offline-1.4.1.zip) | 与离线安装包相同资源，解压即用 | `启动.vbs` |
+| [单文件面板 EXE](https://github.com/shilittle/AppleEmojiSwitcher/releases/download/v1.4.1/AppleEmojiPanel-1.4.1.exe) | 只使用离线表情面板，全部目录和预览已内置 | 双击 EXE |
+| [GUI 运行包](https://github.com/shilittle/AppleEmojiSwitcher/releases/download/v1.4.1/AppleEmojiSwitcher-1.4.1.zip) | 中文界面管理字体、补齐原生缺项、检查绘制效果，并包含增强面板 | `启动.vbs` |
+| [CLI 极简版](https://github.com/shilittle/AppleEmojiSwitcher/releases/download/v1.4.1/AppleEmojiSwitcher-CLI-1.4.1.zip) | 安装固定苹果原版字体及恢复；小于 64 KiB，不需要 Python | `aes.cmd` |
+| [Panel 面板版](https://github.com/shilittle/AppleEmojiSwitcher/releases/download/v1.4.1/AppleEmojiSwitcher-Panel-1.4.1.zip) | 只使用离线表情搜索与输入，不改系统字体 | `表情面板.vbs` |
 
-[完整源码包](https://github.com/shilittle/AppleEmojiSwitcher/releases/download/v1.4.0/AppleEmojiSwitcher-Source-1.4.0.zip) 单独提供，保留构建脚本、测试、固定数据和全部原始预览图。
+[完整源码包](https://github.com/shilittle/AppleEmojiSwitcher/releases/download/v1.4.1/AppleEmojiSwitcher-Source-1.4.1.zip) 单独提供，保留构建脚本、测试、固定数据和全部原始预览图。
 
-GUI / CLI 包不内置字体，首次安装时按固定来源下载；GUI 在执行原生补齐时另准备私有 Python 和构建依赖。面板的目录和预览直接内置于 EXE，约 10.2 MiB，使用时无需联网。完整变更见 [更新记录](CHANGELOG.md)。
+离线安装包和离线便携包内置固定版本的 Apple Emoji TTF，以及 GUI 所需的全部资源；直接校验并读取包内文件，不下载字体。普通 GUI / CLI 轻量包仍按需下载。离线资源缺失或校验失败时会报错，不会转为联网下载。详见 [离线安装说明](docs/OFFLINE-INSTALLER.md)。面板的目录和预览直接内置于 EXE，约 10.2 MiB，使用时无需联网。完整变更见 [更新记录](CHANGELOG.md)。
 
 ## 不升级 Windows，使用最新表情面板
 
-![v1.4.0 表情面板](docs/images/panel-1.4.0.png)
+![表情面板](docs/images/panel-1.4.0.png)
 
-1. 下载并双击 `AppleEmojiPanel-1.4.0.exe` 即可使用；也可以解压面板包，双击 `表情面板.vbs`。运行期间 Win + . 和 Win + ; 打开增强面板。
-2. 需要每次登录自动启用时，勾选托盘菜单“登录时自动启动”。也可运行 `AppleEmojiPanel-1.4.0.exe enable`、`panel.cmd enable`，或在完整 GUI 中点击“启用面板增强”。无需管理员权限或重启。
+1. 下载并双击 `AppleEmojiPanel-1.4.1.exe` 即可使用；也可以解压面板包，双击 `表情面板.vbs`。运行期间 Win + . 和 Win + ; 打开增强面板。
+2. 需要每次登录自动启用时，勾选托盘菜单“登录时自动启动”。也可运行 `AppleEmojiPanel-1.4.1.exe enable`、`panel.cmd enable`，或在完整 GUI 中点击“启用面板增强”。无需管理员权限或重启。
 3. 在目标输入框中按 Win + .，搜索表情，点击或按 Enter 输入。支持中文、英文、码位、分类及最新 Emoji 筛选。
 4. 托盘菜单可退出或打开 Windows 原生面板。`panel.cmd disable` 停用并取消登录启动；`panel.cmd uninstall` 删除面板组件，保留字体与恢复备份。
 
@@ -42,14 +44,14 @@ GUI / CLI 包不内置字体，首次安装时按固定来源下载；GUI 在执
 
 ## GUI 使用
 
-1. 解压完整发布包，双击 `启动.vbs`。
+1. 双击离线安装包，安装后从开始菜单打开 Apple Emoji Switcher；也可解压 GUI 或离线便携包，双击 `启动.vbs`。
 2. 点击“一键替换”。存在有效原生基线时执行字体构建与实际绘制检查；当前字体已被修改或无法确认原始状态时，阅读并确认警告后直接安装 Apple 原版字体。
 3. 在 UAC 提示中允许管理员操作；界面显示“待重启”后，保存工作并重启电脑。
 4. 重启后重新打开工具验证显示，并用随包的 `应用显示验收.html` 在 Edge、记事本和 Win＋句号输入后的正文中核对效果。
 
 工具不会自动重启。重启前可点击“取消待重启操作”；已经替换且原始备份校验有效时可点击“恢复原生”，然后再次重启。恢复流程使用本机备份，可离线执行。没有有效备份时按钮禁用，并明确提示无法由本程序恢复 Windows 原始字体。
 
-GUI 与 CLI 共用约 245 MiB 的字体缓存。缓存位于 `%LOCALAPPDATA%\AppleEmojiSwitcher\cache`，原始备份和事务资料位于 `%ProgramData%\AppleEmojiSwitcher`。工具不修改全局 Python、PATH 或系统代理。
+普通 GUI 与 CLI 共用约 245 MiB 的字体缓存；离线版直接使用安装目录中的 TTF，不再复制一份字体缓存。缓存位于 `%LOCALAPPDATA%\AppleEmojiSwitcher\cache`，原始备份和事务资料位于 `%ProgramData%\AppleEmojiSwitcher`。工具不修改全局 Python、PATH 或系统代理。
 
 CLI 能恢复 GUI 已安装的字体，重复安装不会替换现有模式。存在有效备份时，切换完整／极简模式须先恢复原生并重启；没有有效备份时无法由本程序完成恢复步骤。
 
@@ -72,6 +74,7 @@ GUI 使用 Apple 优先规则，补齐本机原生支持的缺项，检查 Unico
 - `tests`：自动化测试
 - `docs`：公开验证摘要
 - `scripts/build-picker.py`：增量构建单文件面板；详细步骤见 [面板构建说明](docs/PANEL-BUILD.md)
+- `scripts/build-installer.py`：生成内置字体和全部资源的离线安装 EXE；构建参数见 [离线安装说明](docs/OFFLINE-INSTALLER.md)
 - `scripts/package.py`：运行 `python scripts/package.py --variant all` 生成 EXE、GUI / CLI / Panel 运行包、完整源码包及 SHA-256
 - `scripts/generate-readme-comparison.py`：从指定字体生成 README 对比图，不修改系统字体
 

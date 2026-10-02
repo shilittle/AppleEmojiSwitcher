@@ -4,9 +4,11 @@ import importlib.util
 import json
 import re
 import struct
+from copy import deepcopy
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,6 +18,119 @@ spec.loader.exec_module(package)
 
 
 class PortablePackages(unittest.TestCase):
+    def _offline_fixture(self, temporary):
+        """Create a small lock/cache fixture without checking a font into git."""
+        original = json.loads((ROOT / 'fonts.lock.json').read_text(encoding='utf-8'))
+        lock = deepcopy(original)
+        payloads = {}
+
+        font_data = b'fake embedded Apple font for package verification'
+        lock['font']['filename'] = package.PINNED_APPLE_FILENAME
+        lock['font']['size'] = len(font_data)
+        lock['font']['sha256'] = hashlib.sha256(font_data).hexdigest()
+        payloads[('font', lock['font']['filename'])] = font_data
+
+        runtime = lock['runtime']
+        runtime_data = b'fake python runtime archive'
+        runtime['size'] = len(runtime_data)
+        runtime['sha256'] = hashlib.sha256(runtime_data).hexdigest()
+        payloads[('runtime', runtime['filename'])] = runtime_data
+
+        for category in ('wheels', 'unicode'):
+            for entry in lock[category]:
+                data = ('fake ' + category + ' ' + entry['filename']).encode('utf-8')
+                entry['size'] = len(data)
+                entry['sha256'] = hashlib.sha256(data).hexdigest()
+                payloads[(category, entry['filename'])] = data
+
+        cache = Path(temporary) / 'resource-cache'
+        for (category, filename), data in payloads.items():
+            destination = cache / category / filename
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(data)
+        lock_bytes = (json.dumps(lock, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+        return cache, lock_bytes, payloads
+
+    def _with_offline_lock(self, lock_bytes):
+        original_read = package.read_source
+
+        def read_source(root, relative):
+            if Path(root).resolve() == ROOT.resolve() and relative == 'fonts.lock.json':
+                return lock_bytes
+            return original_read(root, relative)
+
+        return mock.patch.object(package, 'read_source', side_effect=read_source)
+
+    def test_source_includes_installer_sources_and_normal_packages_have_no_ttf(self):
+        source = package.package_members(ROOT, 'source')
+        installer_files = [
+            path.relative_to(ROOT).as_posix()
+            for path in (ROOT / 'native' / 'installer').rglob('*')
+            if path.is_file()
+        ] if (ROOT / 'native' / 'installer').is_dir() else []
+        for name in installer_files:
+            self.assertIn(name, source)
+        self.assertFalse(any(name.lower().endswith('.ttf') for name in source))
+        for variant in ('cli', 'gui', 'panel'):
+            self.assertFalse(any(name.lower().endswith('.ttf')
+                                 for name in package.package_members(ROOT, variant)))
+
+    def test_offline_package_bundles_every_verified_resource(self):
+        with tempfile.TemporaryDirectory(prefix='AES-OfflinePackage-') as temporary:
+            cache, lock_bytes, payloads = self._offline_fixture(temporary)
+            with self._with_offline_lock(lock_bytes), \
+                    mock.patch.object(package, 'PINNED_APPLE_SHA256',
+                                       json.loads(lock_bytes)['font']['sha256']), \
+                    mock.patch.object(package, 'PINNED_APPLE_BYTES',
+                                       json.loads(lock_bytes)['font']['size']):
+                members = package.offline_members(ROOT, cache)
+                marker = json.loads(members['offline-resources.json'])
+                self.assertEqual(marker, {'schemaVersion': 1, 'offline': True})
+                for (category, filename), data in payloads.items():
+                    self.assertEqual(members['resources/{}/{}'.format(category, filename)], data)
+
+                output = Path(temporary) / 'dist'
+                output.mkdir()
+                result = package.build(ROOT, output, 'fixture', 'offline', resource_cache=cache)
+                with ZipFile(result['archive']) as bundle:
+                    prefix = 'AppleEmojiSwitcher-Offline/'
+                    names = {name.removeprefix(prefix) for name in bundle.namelist()}
+                    self.assertIn('offline-resources.json', names)
+                    self.assertIn('manifest.sha256', names)
+                    for (category, filename), data in payloads.items():
+                        self.assertEqual(bundle.read(prefix + 'resources/{}/{}'.format(category, filename)), data)
+                    for line in bundle.read(prefix + 'manifest.sha256').decode('utf-8').splitlines():
+                        digest, name = line.split('  ', 1)
+                        self.assertEqual(hashlib.sha256(bundle.read(prefix + name)).hexdigest(), digest)
+
+    def test_offline_package_rejects_missing_corrupt_and_unpinned_resources(self):
+        with tempfile.TemporaryDirectory(prefix='AES-OfflinePackage-') as temporary:
+            cache, lock_bytes, payloads = self._offline_fixture(temporary)
+            lock = json.loads(lock_bytes)
+            with self._with_offline_lock(lock_bytes), \
+                    mock.patch.object(package, 'PINNED_APPLE_SHA256', lock['font']['sha256']), \
+                    mock.patch.object(package, 'PINNED_APPLE_BYTES', lock['font']['size']):
+                missing = cache / 'runtime' / lock['runtime']['filename']
+                missing.unlink()
+                with self.assertRaisesRegex(ValueError, 'Missing offline resource'):
+                    package.offline_members(ROOT, cache)
+
+                cache, lock_bytes, payloads = self._offline_fixture(Path(temporary) / 'corrupt')
+                corrupt_path = cache / 'unicode' / lock['unicode'][0]['filename']
+                corrupt = bytearray(corrupt_path.read_bytes())
+                corrupt[0] ^= 1
+                corrupt_path.write_bytes(corrupt)
+                with self._with_offline_lock(lock_bytes):
+                    with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch'):
+                        package.offline_members(ROOT, cache)
+
+                bad_lock = deepcopy(lock)
+                bad_lock['font']['sha256'] = '0' * 64
+                bad_lock_bytes = (json.dumps(bad_lock) + '\n').encode('utf-8')
+                with self._with_offline_lock(bad_lock_bytes):
+                    with self.assertRaisesRegex(ValueError, 'pinned release'):
+                        package.offline_members(ROOT, cache)
+
     def test_gui_readme_images_are_packaged(self):
         members = package.package_members(ROOT, 'gui')
         images = re.findall(r'!\[[^\]]*\]\(([^)]+)\)', members['README.md'].decode('utf-8-sig'))

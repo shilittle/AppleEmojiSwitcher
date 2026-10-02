@@ -34,8 +34,12 @@ python scripts/package.py --variant exe
 | `AppleEmojiSwitcher-版本.zip` | 字体管理 GUI、CLI 与面板的运行包 |
 | `AppleEmojiSwitcher-CLI-版本.zip` | 原有极简字体管理 CLI |
 | `AppleEmojiSwitcher-Source-版本.zip` | 完整源码、原始预览、固定数据和构建测试工具 |
+| `AppleEmojiSwitcher-Offline-版本.zip` | GUI、CLI、面板及全部固定字体和运行资源 |
+| `AppleEmojiSwitcher-Offline-Setup-版本.exe` | 同一离线载荷的中文安装向导，使用 LZMA 压缩 |
 
 源码包保留原始预览，便于核验与重新压缩；运行包只携带嵌入 EXE，不重复携带开发资料或原图。每项产物都有 SHA-256；ZIP 内另有逐文件清单。
+
+离线包需要额外提供已校验的字体资源缓存，不包含在默认 `--variant all` 中。离线 ZIP 使用 `python scripts/package.py --variant offline --resource-cache 路径` 生成；安装 EXE 的 NSIS 构建方法见 [离线安装说明](OFFLINE-INSTALLER.md)。
 
 ## 验证
 
