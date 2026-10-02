@@ -18,6 +18,8 @@ namespace AesPicker.Tests
             CategoriesNewestAndRecentWork();
             PickerFormConstructsAndDisposesWithoutHook();
             PickerLayoutAndArrowNavigationFollowVisibleRows();
+            RebuiltTilesKeepDpiScale();
+            KeyboardEditingAndPaginationWork();
         }
 
         private static void Utf16SequenceIsLossless()
@@ -60,6 +62,63 @@ namespace AesPicker.Tests
                 "plane\t\u2708\uFE0F\t飞机\tairplane\t旅行\t16.0\t飞行 travel\tnoto",
                 "face\t\uD83E\uDEE9\t黑眼圈脸\tface with bags under eyes\t笑脸\t17.0\t脸 tired\tapple"
             });
+        }
+
+        private static void RebuiltTilesKeepDpiScale()
+        {
+            BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            foreach (float scale in new float[] { 1.25F, 1.5F, 2F })
+            {
+                using (PickerForm form = new PickerForm(SampleCatalog(), Path.GetTempPath(), null))
+                {
+                    ((NotifyIcon)typeof(PickerForm).GetField("_tray", flags).GetValue(form)).Visible = false;
+                    form.CreateControl();
+                    form.Scale(new SizeF(scale, scale));
+                    FlowLayoutPanel grid = (FlowLayoutPanel)typeof(PickerForm).GetField("_grid", flags).GetValue(form);
+                    Size scaledSize = grid.Controls[0].Size;
+                    typeof(PickerForm).GetMethod("RebuildGrid", flags).Invoke(form, null);
+                    Equal(scaledSize, grid.Controls[0].Size, "缩放后搜索重建保留表情尺寸");
+                }
+            }
+        }
+
+        private static void KeyboardEditingAndPaginationWork()
+        {
+            List<string> rows = new List<string>();
+            for (int i = 0; i < 260; i++) rows.Add("item" + i + "\tA\t测试\ttest entry\t人物\t18.0\tkeyword\tapple");
+            BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            using (PickerForm form = new PickerForm(Catalog.FromLines(rows), Path.GetTempPath(), null))
+            {
+                ((NotifyIcon)typeof(PickerForm).GetField("_tray", flags).GetValue(form)).Visible = false;
+                form.StartPosition = FormStartPosition.Manual;
+                form.Location = new Point(-20000, -20000);
+                form.Show();
+                TextBox search = (TextBox)typeof(PickerForm).GetField("_search", flags).GetValue(form);
+                MethodInfo keyDown = typeof(PickerForm).GetMethod("PickerKeyDown", flags);
+                FieldInfo page = typeof(PickerForm).GetField("_page", flags);
+                FieldInfo selected = typeof(PickerForm).GetField("_selectedIndex", flags);
+                search.Text = "test";
+                search.Focus();
+                search.Select(0, 2);
+                KeyEventArgs copy = new KeyEventArgs(Keys.Control | Keys.C);
+                keyDown.Invoke(form, new object[] { form, copy });
+                Equal(false, copy.SuppressKeyPress, "保留搜索文本复制");
+                KeyEventArgs right = new KeyEventArgs(Keys.Right);
+                keyDown.Invoke(form, new object[] { form, right });
+                Equal(false, right.SuppressKeyPress, "保留搜索光标移动");
+                keyDown.Invoke(form, new object[] { form, new KeyEventArgs(Keys.Down) });
+                Equal(false, search.Focused, "方向键进入网格");
+                keyDown.Invoke(form, new object[] { form, new KeyEventArgs(Keys.PageDown) });
+                Equal(1, (int)page.GetValue(form), "PageDown 翻页");
+                keyDown.Invoke(form, new object[] { form, new KeyEventArgs(Keys.PageUp) });
+                Equal(0, (int)page.GetValue(form), "PageUp 翻页");
+                selected.SetValue(form, 239);
+                keyDown.Invoke(form, new object[] { form, new KeyEventArgs(Keys.Right) });
+                Equal(1, (int)page.GetValue(form), "页末向右跨页");
+                keyDown.Invoke(form, new object[] { form, new KeyEventArgs(Keys.Left) });
+                Equal(0, (int)page.GetValue(form), "页首向左跨页");
+                Equal(239, (int)selected.GetValue(form), "返回上一页末项");
+            }
         }
 
         private static void PickerFormConstructsAndDisposesWithoutHook()

@@ -31,6 +31,31 @@ function Assert-ControllerResult {
     Assert-Equal ($Result.ExitCode -eq 0) $Success ($Message + ' exit code')
 }
 
+function Invoke-StartupHarness {
+    param([Parameter(Mandatory = $true)][string]$Harness, [Parameter(Mandatory = $true)][bool]$Enabled)
+    $output = & $Harness $(if ($Enabled) { 'enable' } else { 'disable' }) 2>&1
+    $code = $LASTEXITCODE
+    $parts = (($output | Out-String).Trim() -split '\|', 6)
+    if ($parts.Count -ne 6) { throw ('startup harness returned invalid output: ' + ($output | Out-String)) }
+    return [pscustomobject]@{
+        ExitCode = $code
+        Success = [bool]::Parse($parts[0])
+        Command = $parts[1]
+        State = $parts[2]
+        Enabled = [bool]::Parse($parts[3])
+        Running = [bool]::Parse($parts[4])
+        FailureReason = $parts[5]
+    }
+}
+
+function Assert-StartupResult {
+    param($Result, [bool]$Success, [string]$State, [string]$Message)
+    Assert-Equal $Result.Success $Success ($Message + ' success')
+    Assert-Equal $Result.Command 'configure_startup' ($Message + ' command')
+    Assert-Equal $Result.State $State ($Message + ' state')
+    Assert-Equal ($Result.ExitCode -eq 0) $Success ($Message + ' exit code')
+}
+
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $repoRoot 'native\picker\build-picker.cmd'
 $compiledController = Join-Path $repoRoot 'bin\PanelController.LifecycleTest.exe'
@@ -45,6 +70,10 @@ $oldRegistry = $env:AES_PICKER_TEST_REGISTRY_PATH
 $oldWait = $env:AES_PICKER_TEST_WAIT_MS
 $oldUiFailure = $env:AES_PICKER_TEST_UI_FAIL
 $portableController = $null
+$harnessSource = Join-Path $tempRoot 'StartupHarness.cs'
+$harness = Join-Path $portableBin 'StartupHarness.exe'
+$compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) { $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework\v4.0.30319\csc.exe' }
 
 try {
     & cmd.exe /d /c $build --lifecycle-stub
@@ -58,6 +87,35 @@ try {
     [IO.File]::WriteAllText((Join-Path $portableBin 'picker-data\catalog.tsv'), "unicode`tname`n😀`ttest", (New-Object Text.UTF8Encoding($false)))
     [IO.File]::WriteAllText((Join-Path $portableBin 'picker-data\images\sample.txt'), 'fixture', (New-Object Text.UTF8Encoding($false)))
     $portableController = Join-Path $portableBin 'PanelController.exe'
+    if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) { throw 'C# compiler for startup harness was not found' }
+    $harnessCode = @'
+using System;
+using System.Reflection;
+
+internal static class StartupHarness
+{
+    private static object Field(object value, string name)
+    {
+        return value.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public).GetValue(value);
+    }
+
+    private static int Main(string[] args)
+    {
+        if (args == null || args.Length != 1 || (args[0] != "enable" && args[0] != "disable")) return 2;
+        Assembly assembly = Assembly.LoadFrom(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "PanelController.exe"));
+        Type lifecycle = assembly.GetType("AesPicker.Lifecycle", true);
+        MethodInfo method = lifecycle.GetMethod("ConfigureStartup", BindingFlags.Static | BindingFlags.NonPublic);
+        if (method == null) return 3;
+        object result = method.Invoke(null, new object[] { args[0] == "enable" });
+        bool success = Convert.ToBoolean(Field(result, "Success"));
+        Console.WriteLine(success + "|" + Field(result, "Command") + "|" + Field(result, "State") + "|" + Field(result, "Enabled") + "|" + Field(result, "Running") + "|" + Field(result, "FailureReason"));
+        return success ? 0 : 1;
+    }
+}
+'@
+    [IO.File]::WriteAllText($harnessSource, $harnessCode, (New-Object Text.UTF8Encoding($false)))
+    & $compiler /nologo /target:exe ("/out:" + $harness) $harnessSource
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $harness -PathType Leaf)) { throw 'startup harness build failed' }
 
     $env:LOCALAPPDATA = $isolatedLocalAppData
     $env:AES_PICKER_TEST_MODE = '1'
@@ -77,10 +135,33 @@ try {
     Assert-True (Test-Path -LiteralPath (Join-Path $installedRoot 'PanelController.exe') -PathType Leaf) 'controller copied into isolated local app data'
     Assert-True (Test-Path -LiteralPath (Join-Path $installedRoot 'picker-data\catalog.tsv') -PathType Leaf) 'catalog copied into isolated local app data'
     Assert-True (Test-Path -LiteralPath (Join-Path $installedRoot 'install-manifest.txt') -PathType Leaf) 'owned-file manifest written'
+    $installedController = Join-Path $installedRoot 'PanelController.exe'
     $runKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($registryPath, $false)
     try {
         Assert-True ($null -ne $runKey) 'isolated test startup key was created'
         Assert-True (-not [string]::IsNullOrWhiteSpace([string]$runKey.GetValue('AppleEmojiSwitcher.PanelController', $null))) 'isolated test startup value was created'
+    }
+    finally { if ($null -ne $runKey) { $runKey.Dispose() } }
+
+    $installedHarness = Join-Path $installedRoot 'StartupHarness.exe'
+    Copy-Item -LiteralPath $harness -Destination $installedHarness -Force
+    $startupDisabled = Invoke-StartupHarness -Harness $installedHarness -Enabled $false
+    Assert-StartupResult $startupDisabled $true 'startup_disabled' 'startup checkbox disable'
+    Assert-True (-not $startupDisabled.Enabled) 'startup checkbox disable reports no registration'
+    Assert-True $startupDisabled.Running 'startup checkbox disable leaves current panel running'
+    $runKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($registryPath, $false)
+    try {
+        Assert-True ($null -eq $runKey -or $null -eq $runKey.GetValue('AppleEmojiSwitcher.PanelController', $null)) 'startup checkbox disable did not leave a startup value'
+    }
+    finally { if ($null -ne $runKey) { $runKey.Dispose() } }
+
+    $startupEnabled = Invoke-StartupHarness -Harness $installedHarness -Enabled $true
+    Assert-StartupResult $startupEnabled $true 'startup_enabled' 'startup checkbox enable'
+    Assert-True $startupEnabled.Enabled 'startup checkbox enable reports registration'
+    Assert-True $startupEnabled.Running 'startup checkbox enable leaves current panel running'
+    $runKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($registryPath, $false)
+    try {
+        Assert-True ($null -ne $runKey -and -not [string]::IsNullOrWhiteSpace([string]$runKey.GetValue('AppleEmojiSwitcher.PanelController', $null))) 'startup checkbox enable restored the startup value'
     }
     finally { if ($null -ne $runKey) { $runKey.Dispose() } }
 
@@ -97,6 +178,19 @@ try {
     }
     finally { if ($null -ne $runKey) { $runKey.Dispose() } }
 
+    $controllerLock = [IO.File]::Open($installedController, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        $lockedStartup = Invoke-StartupHarness -Harness $harness -Enabled $true
+        Assert-StartupResult $lockedStartup $false 'failed' 'startup checkbox refuses a locked installed controller'
+        Assert-Equal $lockedStartup.FailureReason 'installed_controller_locked' 'locked installed controller failure reason'
+    }
+    finally { $controllerLock.Dispose() }
+
+    $portableStartup = Invoke-StartupHarness -Harness $harness -Enabled $true
+    Assert-StartupResult $portableStartup $true 'startup_enabled' 'portable startup checkbox enable installs current payload'
+    Assert-True $portableStartup.Enabled 'portable startup checkbox enable reports registration'
+    Assert-True (-not $portableStartup.Running) 'portable startup checkbox enable does not start a second panel'
+
     $env:AES_PICKER_TEST_UI_FAIL = '1'
     $startupFailure = Invoke-ControllerJson -Controller $portableController -Arguments @('enable', '--json')
     Assert-ControllerResult $startupFailure $false 'enable' 'startup failure is surfaced'
@@ -109,7 +203,6 @@ try {
     New-Item -ItemType Directory -Path (Join-Path $installedRoot 'user-data') -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $installedRoot 'user-data\keep.txt'), 'keep', (New-Object Text.UTF8Encoding($false)))
 
-    $installedController = Join-Path $installedRoot 'PanelController.exe'
     $uninstall = Invoke-ControllerJson -Controller $installedController -Arguments @('uninstall', '--json')
     Assert-ControllerResult $uninstall $true 'uninstall' 'self uninstall is scheduled after controller exits'
     Assert-Equal ([string]$uninstall.Payload.state) 'uninstall_scheduled' 'installed controller uses delayed self cleanup'
@@ -131,7 +224,7 @@ try {
     [IO.Directory]::Delete($junction, $false)
     Assert-True (-not (Test-Path -LiteralPath $junction)) 'junction fixture was removed without traversing its target'
 
-    'PASS picker lifecycle: isolated install/start/stop, failed readiness rollback, self-uninstall, manifest user-data preservation, and reparse rejection.'
+    'PASS picker lifecycle: isolated install/start/stop, live startup toggle, portable startup install, locked-controller refusal, failed readiness rollback, self-uninstall, manifest user-data preservation, and reparse rejection.'
 }
 finally {
     if (-not [string]::IsNullOrEmpty($portableController) -and (Test-Path -LiteralPath $portableController -PathType Leaf)) {

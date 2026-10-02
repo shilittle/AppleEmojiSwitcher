@@ -14,10 +14,10 @@ Apple Emoji 字体、Windows Segoe UI Emoji 以及其中的图案和数据归各
 
 固定下载地址、版本、大小和校验值见 [`fonts.lock.json`](https://github.com/shilittle/AppleEmojiSwitcher/blob/v1.3.0/fonts.lock.json)，来源链接见 [`SOURCES.md`](https://github.com/shilittle/AppleEmojiSwitcher/blob/v1.3.0/SOURCES.md)。
 
-## v1.3.0 增强面板
+## 增强面板资源
 
-- 以下数据文件在源码中的目录为 `picker/data/`，解压后的 GUI 和 Panel 包中目录均为 `bin/picker-data/`。
+- 原始数据和预览在源码的 `picker/data/`；v1.4.0 运行包将目录、优化预览及许可嵌入 EXE 的 `AesPicker.Assets` 资源。ZIP 包另附 `licenses/` 中的许可原文。
 - Unicode Emoji 18.0 与 CLDR 中英文名称：来源版本、SHA-256、预发布标记见该目录下的 `sources.json`，许可原文见 `LICENSE.txt`。
-- Apple 预览图由 `fonts.lock.json` 指定的字体提取，Apple 图案权利仍属 Apple；不将图案误标成 Noto。
-- Noto 回退预览由 Google Noto Emoji commit `06121655d0e82f9cae6e7ba6feed4fa6fdbfc2a4` 的 Windows Compatible 字体生成。字体使用 SIL OFL 1.1，见同目录下的 `NOTO-LICENSE.txt`。具体源文件 SHA-256 和每张预览图校验值见 `preview-report.json`。
+- 程序图标复用同源笑脸预览。Apple 预览图由 `fonts.lock.json` 指定的字体提取，Apple 图案权利仍属 Apple；不将图案误标成 Noto。
+- Noto 回退预览由 Google Noto Emoji commit `06121655d0e82f9cae6e7ba6feed4fa6fdbfc2a4` 的 Windows Compatible 字体生成。字体使用 SIL OFL 1.1，见同目录下的 `NOTO-LICENSE.txt`。具体源文件 SHA-256 和每张原始预览图校验值见源码中的 `preview-report.json`；运行预览保留 72 × 72 分辨率，采用调色板压缩。
 - 增强面板使用 Windows 自带 .NET Framework、WinForms 和 Win32 API。没有第三方输入宿主注入依赖；MinHook 仅存在于未启用的历史研究源码。

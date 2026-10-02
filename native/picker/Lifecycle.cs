@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Reflection;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
@@ -175,7 +176,7 @@ namespace AesPicker
                         return Result(false, "enable", "failed", "已有面板后台未在限定时间内停止，未覆盖文件。", "stop_timeout");
                     }
 
-                    if (!PathsEqual(sourceRoot, installRoot))
+                    if (!IsSourceInstalledController(sourceRoot, installRoot))
                     {
                         InstallPayload(sourceRoot, installRoot, sourceFiles);
                     }
@@ -217,6 +218,50 @@ namespace AesPicker
             catch (Exception ex)
             {
                 return Result(false, "disable", "failed", "无法停用面板增强：" + ex.Message, GetFailureReason(ex));
+            }
+        }
+
+        // Tray UI uses this for its login-start checkbox.  It deliberately
+        // does not signal the session stop event: changing future-login state
+        // must not close the panel that owns the checkbox.
+        internal static ControllerResult ConfigureStartup(bool enabled)
+        {
+            try
+            {
+                using (AcquireOperationLock())
+                {
+                    string installRoot = GetInstallRoot();
+                    EnsureNoReparsePoints(installRoot);
+                    ThrowIfUninstallPending(installRoot);
+
+                    if (!enabled)
+                    {
+                        RemoveOwnedStartupRegistration();
+                        return Result(true, "configure_startup", "startup_disabled", "登录启动项已移除，当前面板保持运行。", string.Empty);
+                    }
+
+                    string sourceRoot = GetApplicationBaseDirectory();
+                    List<string> sourceFiles = GetSourcePayload(sourceRoot);
+                    if (!IsSourceInstalledController(sourceRoot, installRoot))
+                    {
+                        // A tray process may be portable while a different
+                        // Windows session still runs the installed controller.
+                        // Refuse the update before changing its manifest.
+                        EnsureInstalledControllerCanBeUpdated(installRoot);
+                        InstallPayload(sourceRoot, installRoot, sourceFiles);
+                    }
+                    else
+                    {
+                        ValidateInstalledPayload(installRoot);
+                    }
+
+                    SetStartupRegistration();
+                    return Result(true, "configure_startup", "startup_enabled", "已设置登录启动项，当前面板保持运行。", string.Empty);
+                }
+            }
+            catch (Exception ex)
+            {
+                return Result(false, "configure_startup", "failed", "无法更新登录启动项：" + ex.Message, GetFailureReason(ex));
             }
         }
 
@@ -318,7 +363,22 @@ namespace AesPicker
             try
             {
                 string root = GetInstallRoot();
-                return File.Exists(CombineUnder(root, ControllerFileName)) && File.Exists(CombineUnder(root, CatalogRelativePath));
+                string controller = CombineUnder(root, ControllerFileName);
+                if (!File.Exists(controller) || (File.GetAttributes(controller) & FileAttributes.ReparsePoint) != 0)
+                {
+                    return false;
+                }
+
+                if (HasEmbeddedAssets())
+                {
+                    // A resource-backed controller intentionally has no loose
+                    // catalog.  Its manifest proves this directory is ours,
+                    // and the resource check avoids recognizing a damaged or
+                    // unrelated PanelController.exe as an installed release.
+                    return IsOwnedEmbeddedInstalledController(root, controller);
+                }
+
+                return File.Exists(CombineUnder(root, CatalogRelativePath));
             }
             catch
             {
@@ -621,13 +681,22 @@ namespace AesPicker
         private static List<string> GetSourcePayload(string sourceRoot)
         {
             EnsureNoReparsePoints(sourceRoot);
-            string controller = CombineUnder(sourceRoot, ControllerFileName);
+            string controller = GetSourcePayloadFile(sourceRoot, ControllerFileName);
             string catalog = CombineUnder(sourceRoot, CatalogRelativePath);
             string images = CombineUnder(sourceRoot, ImagesRelativePath);
             if (!File.Exists(controller))
             {
                 throw new LifecycleException("source_controller_missing", "便携包缺少 PanelController.exe。 ");
             }
+
+            if (HasEmbeddedAssets())
+            {
+                // A downloaded executable may retain its public release name.
+                // The executable that is actually running is the sole payload;
+                // all picker data is loaded from its embedded resource.
+                return new List<string>(new string[] { ControllerFileName });
+            }
+
             if (!File.Exists(catalog))
             {
                 throw new LifecycleException("source_catalog_missing", "便携包缺少 picker-data\\catalog.tsv。 ");
@@ -709,7 +778,7 @@ namespace AesPicker
                 for (i = 0; i < sourceFiles.Count; i++)
                 {
                     string relative = sourceFiles[i];
-                    CopyFileSafe(CombineUnder(sourceRoot, relative), CombineUnder(staging, relative));
+                    CopyFileSafe(GetSourcePayloadFile(sourceRoot, relative), CombineUnder(staging, relative));
                 }
 
                 List<string> previous = ReadManifestIfPresent(installRoot);
@@ -735,9 +804,122 @@ namespace AesPicker
         private static void ValidateInstalledPayload(string installRoot)
         {
             EnsureNoReparsePoints(installRoot);
-            if (!File.Exists(CombineUnder(installRoot, ControllerFileName)) || !File.Exists(CombineUnder(installRoot, CatalogRelativePath)))
+            string controller = CombineUnder(installRoot, ControllerFileName);
+            if (HasEmbeddedAssets())
+            {
+                if (!IsOwnedEmbeddedInstalledController(installRoot, controller))
+                {
+                    throw new LifecycleException("installed_payload_invalid", "已安装的内嵌面板文件不完整。 ");
+                }
+                return;
+            }
+            if (!File.Exists(controller) || !File.Exists(CombineUnder(installRoot, CatalogRelativePath)))
             {
                 throw new LifecycleException("installed_payload_invalid", "已安装的面板文件不完整。 ");
+            }
+        }
+
+        private static string GetSourcePayloadFile(string sourceRoot, string relative)
+        {
+            if (HasEmbeddedAssets() && string.Equals(relative, ControllerFileName, StringComparison.OrdinalIgnoreCase))
+            {
+                return GetExecutingControllerPath();
+            }
+            return CombineUnder(sourceRoot, relative);
+        }
+
+        private static bool IsSourceInstalledController(string sourceRoot, string installRoot)
+        {
+            return HasEmbeddedAssets()
+                ? PathsEqual(GetExecutingControllerPath(), CombineUnder(installRoot, ControllerFileName))
+                : PathsEqual(sourceRoot, installRoot);
+        }
+
+        private static void EnsureInstalledControllerCanBeUpdated(string installRoot)
+        {
+            string controller = CombineUnder(installRoot, ControllerFileName);
+            if (!File.Exists(controller))
+            {
+                return;
+            }
+            if ((File.GetAttributes(controller) & FileAttributes.ReparsePoint) != 0)
+            {
+                throw new LifecycleException("unsafe_reparse_path", "拒绝覆盖重解析点控制器文件。 ");
+            }
+            try
+            {
+                using (FileStream stream = new FileStream(controller, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+            }
+            catch (IOException)
+            {
+                throw new LifecycleException("installed_controller_locked", "已安装的面板控制器正在其他会话使用，未覆盖文件。 ");
+            }
+        }
+
+        private static string GetExecutingControllerPath()
+        {
+            string path = null;
+            try
+            {
+                Assembly executing = Assembly.GetExecutingAssembly();
+                if (executing != null)
+                {
+                    path = executing.Location;
+                }
+            }
+            catch { }
+            if (string.IsNullOrEmpty(path))
+            {
+                Assembly entry = Assembly.GetEntryAssembly();
+                path = entry == null ? null : entry.Location;
+            }
+            if (string.IsNullOrEmpty(path) || !File.Exists(path))
+            {
+                throw new LifecycleException("source_controller_missing", "无法定位正在运行的 PanelController.exe。 ");
+            }
+            path = Path.GetFullPath(path);
+            EnsureNoReparsePoints(path);
+            return path;
+        }
+
+        private static bool HasEmbeddedAssets()
+        {
+#if AES_LIFECYCLE_STUB
+            return false;
+#else
+            return PickerAssets.IsEmbedded;
+#endif
+        }
+
+        private static bool IsOwnedEmbeddedInstalledController(string installRoot, string controller)
+        {
+            if (!File.Exists(controller) || (File.GetAttributes(controller) & FileAttributes.ReparsePoint) != 0)
+            {
+                return false;
+            }
+            List<string> files = ReadManifest(installRoot);
+            if (!files.Contains(ControllerFileName))
+            {
+                return false;
+            }
+            try
+            {
+                byte[] image = File.ReadAllBytes(controller);
+                AppDomain inspectionDomain = AppDomain.CreateDomain("AppleEmojiSwitcher.PanelMetadata." + Guid.NewGuid().ToString("N"));
+                try
+                {
+                    string inspectorAssembly = Assembly.GetExecutingAssembly().Location;
+                    EmbeddedControllerInspector inspector = (EmbeddedControllerInspector)inspectionDomain.CreateInstanceFromAndUnwrap(inspectorAssembly, typeof(EmbeddedControllerInspector).FullName);
+                    return inspector.HasEmbeddedAssets(image);
+                }
+                finally
+                {
+                    AppDomain.Unload(inspectionDomain);
+                }
+            }
+            catch
+            {
+                return false;
             }
         }
 
@@ -1339,6 +1521,27 @@ namespace AesPicker
             if (mutex == null) return;
             try { mutex.ReleaseMutex(); } catch (ApplicationException) { }
             mutex.Close();
+        }
+    }
+
+    // Each inspection runs in an unloadable reflection-only context.  This
+    // keeps identity caching and file handles out of the long-lived tray
+    // process, while never executing code from the controller being checked.
+    public sealed class EmbeddedControllerInspector : MarshalByRefObject
+    {
+        public bool HasEmbeddedAssets(byte[] image)
+        {
+            if (image == null || image.Length == 0)
+            {
+                return false;
+            }
+            Assembly assembly = Assembly.ReflectionOnlyLoad(image);
+            return assembly.GetManifestResourceInfo("AesPicker.Assets") != null;
+        }
+
+        public override object InitializeLifetimeService()
+        {
+            return null;
         }
     }
 

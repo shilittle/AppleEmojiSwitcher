@@ -1,8 +1,9 @@
-"""Verify the three portable variants using only the Python standard library."""
+"""Verify compact runtime packages and the complete rebuildable source tree."""
 import hashlib
 import importlib.util
 import json
 import re
+import struct
 from pathlib import Path
 import tempfile
 import unittest
@@ -37,7 +38,9 @@ class PortablePackages(unittest.TestCase):
             with ZipFile(panel['archive']) as bundle:
                 names = {name.removeprefix('AppleEmojiSwitcher-Panel/') for name in bundle.namelist()}
                 self.assertEqual(names, {*package.panel_members(ROOT), 'README.md', 'manifest.sha256'})
-                self.assertEqual(sum(n.endswith('.png') for n in names), 3963)
+                self.assertEqual(sum(n.endswith('.png') for n in names), 0)
+                self.assertIn(b'AesPicker.Assets', bundle.read('AppleEmojiSwitcher-Panel/bin/PanelController.exe'))
+                self.assertLess(panel['bytes'], 12 * 1024 * 1024)
                 self.assertNotIn('bin/PanelHook.dll', names)
                 self.assertFalse(any('python' in name.lower() or 'builder/' in name or 'fonts.lock' in name for name in names))
                 gui = package.package_members(ROOT, 'gui')
@@ -47,17 +50,43 @@ class PortablePackages(unittest.TestCase):
     def test_analysis_artifacts_are_not_shipped(self):
         with tempfile.TemporaryDirectory(prefix='AES-PackageAnalysis-') as temporary:
             root = Path(temporary)
-            for name, content in package.package_members(ROOT, 'gui').items():
+            for name, content in package.package_members(ROOT, 'source').items():
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(content)
             import shutil
             shutil.copytree(ROOT / 'picker/data', root / 'picker/data', dirs_exist_ok=True)
             analysis = root / 'native/panel/.analysis/local-process.json'
-            analysis.parent.mkdir(parents=True)
+            analysis.parent.mkdir(parents=True, exist_ok=True)
             analysis.write_text('{"machineOnly":true}')
             self.assertNotIn('native/panel/.analysis/local-process.json',
-                             package.package_members(root, 'gui'))
+                             package.package_members(root, 'source'))
+
+    def test_source_can_rebuild_without_runtime_duplication(self):
+        members = package.package_members(ROOT, 'source')
+        self.assertEqual(sum(n.startswith('picker/data/images/') for n in members), 3963)
+        for name in ('scripts/build-picker.py', 'scripts/build-picker-assets.py',
+                     'native/picker/PickerAssets.cs', 'native/picker/PanelUi.cs',
+                     'picker/data/catalog.tsv', 'picker/sources/emoji-test-18.0.0.txt'):
+            self.assertIn(name, members)
+        self.assertFalse(any(n.endswith(('.exe', '.dll', '.pdb')) for n in members))
+        runtime = package.package_members(ROOT, 'gui')
+        self.assertFalse(any(n.startswith(('native/', 'tests/', 'picker/', 'scripts/')) for n in runtime))
+
+    def test_standalone_is_exact_release_binary(self):
+        with tempfile.TemporaryDirectory(prefix='AES-Standalone-') as temporary:
+            version = (ROOT / 'VERSION').read_text().strip()
+            result = package.standalone(ROOT, Path(temporary), version)
+            artifact = Path(result['archive'])
+            data = artifact.read_bytes()
+            self.assertEqual(data, (ROOT / 'bin/PanelController.exe').read_bytes())
+            pe_offset = struct.unpack_from('<I', data, 0x3c)[0]
+            self.assertEqual(data[pe_offset:pe_offset + 4], b'PE\0\0')
+            self.assertEqual(struct.unpack_from('<H', data, pe_offset + 24 + 68)[0], 2,
+                             'Double-click release must use Windows GUI subsystem, without a console flash')
+            self.assertLess(result['bytes'], 12 * 1024 * 1024)
+            self.assertEqual(hashlib.sha256(artifact.read_bytes()).hexdigest(), result['sha256'])
+            self.assertIn(result['sha256'], artifact.with_suffix('.exe.sha256').read_text())
 
     def test_cli_is_minimal_and_uses_same_core(self):
         with tempfile.TemporaryDirectory(prefix='AES-Packages-') as temporary:

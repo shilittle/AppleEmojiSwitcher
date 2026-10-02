@@ -10,271 +10,6 @@ using System.Windows.Forms;
 
 namespace AesPicker
 {
-    /// <summary>One UTF-8 catalog.tsv row.  Sequence is intentionally kept as a .NET string without normalization.</summary>
-    public sealed class CatalogEntry
-    {
-        public CatalogEntry(string id, string sequence, string nameZh, string nameEn,
-            string groupZh, string version, string keywords, string previewKind)
-        {
-            Id = id ?? String.Empty;
-            Sequence = sequence ?? String.Empty;
-            NameZh = nameZh ?? String.Empty;
-            NameEn = nameEn ?? String.Empty;
-            GroupZh = groupZh ?? String.Empty;
-            Version = version ?? String.Empty;
-            Keywords = keywords ?? String.Empty;
-            PreviewKind = previewKind ?? String.Empty;
-            SearchIndex = BuildSearchIndex();
-            CodePoints = BuildCodePoints(Sequence);
-        }
-
-        public string Id { get; private set; }
-        public string Sequence { get; private set; }
-        public string NameZh { get; private set; }
-        public string NameEn { get; private set; }
-        public string GroupZh { get; private set; }
-        public string Version { get; private set; }
-        public string Keywords { get; private set; }
-        public string PreviewKind { get; private set; }
-        public string CodePoints { get; private set; }
-        internal string SearchIndex { get; private set; }
-
-        public string DisplayName
-        {
-            get
-            {
-                if (!String.IsNullOrEmpty(NameZh) && !String.IsNullOrEmpty(NameEn)) return NameZh + " / " + NameEn;
-                if (!String.IsNullOrEmpty(NameZh)) return NameZh;
-                if (!String.IsNullOrEmpty(NameEn)) return NameEn;
-                return Id;
-            }
-        }
-
-        private string BuildSearchIndex()
-        {
-            return Catalog.Fold(Id + " " + Sequence + " " + NameZh + " " + NameEn + " " +
-                GroupZh + " " + Version + " " + Keywords + " " + BuildCodePoints(Sequence));
-        }
-
-        internal static string BuildCodePoints(string value)
-        {
-            if (String.IsNullOrEmpty(value)) return String.Empty;
-            StringBuilder result = new StringBuilder();
-            for (int i = 0; i < value.Length; i++)
-            {
-                int codePoint;
-                if (Char.IsHighSurrogate(value[i]) && i + 1 < value.Length && Char.IsLowSurrogate(value[i + 1]))
-                {
-                    codePoint = Char.ConvertToUtf32(value[i], value[i + 1]);
-                    i++;
-                }
-                else
-                {
-                    codePoint = value[i];
-                }
-                if (result.Length > 0) result.Append(' ');
-                result.Append("U+");
-                result.Append(codePoint.ToString("X"));
-            }
-            return result.ToString();
-        }
-    }
-
-    /// <summary>Loads and searches the tab-separated, UTF-8 catalog supplied with the panel package.</summary>
-    public sealed class Catalog
-    {
-        private readonly List<CatalogEntry> _entries;
-        private readonly Dictionary<string, CatalogEntry> _byId;
-        private readonly List<string> _groups;
-        private readonly string _latestVersion;
-
-        private Catalog(List<CatalogEntry> entries)
-        {
-            _entries = entries;
-            _byId = new Dictionary<string, CatalogEntry>(StringComparer.Ordinal);
-            _groups = new List<string>();
-            foreach (CatalogEntry entry in entries)
-            {
-                _byId.Add(entry.Id, entry);
-                if (!String.IsNullOrEmpty(entry.GroupZh) && !_groups.Contains(entry.GroupZh)) _groups.Add(entry.GroupZh);
-            }
-            _latestVersion = FindLatestVersion(entries);
-        }
-
-        public IList<CatalogEntry> Entries { get { return _entries.AsReadOnly(); } }
-        public IList<string> Groups { get { return _groups.AsReadOnly(); } }
-        public string LatestVersion { get { return _latestVersion; } }
-
-        public static Catalog Load(string dataRoot)
-        {
-            if (String.IsNullOrEmpty(dataRoot)) throw new ArgumentException("缺少面板数据目录。", "dataRoot");
-            string path = Path.Combine(dataRoot, "catalog.tsv");
-            if (!File.Exists(path)) throw new FileNotFoundException("未找到表情目录 catalog.tsv。", path);
-            List<string> lines = new List<string>();
-            using (StreamReader reader = new StreamReader(path, new UTF8Encoding(false, true), true))
-            {
-                string line;
-                while ((line = reader.ReadLine()) != null) lines.Add(line);
-            }
-            return FromLines(lines);
-        }
-
-        public static Catalog FromLines(IEnumerable<string> lines)
-        {
-            if (lines == null) throw new ArgumentNullException("lines");
-            List<CatalogEntry> entries = new List<CatalogEntry>();
-            HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
-            int lineNumber = 0;
-            foreach (string raw in lines)
-            {
-                lineNumber++;
-                if (String.IsNullOrEmpty(raw)) continue;
-                string[] values = raw.Split('\t');
-                if (values.Length != 8) throw new InvalidDataException("catalog.tsv 第 " + lineNumber + " 行必须包含 8 列。");
-                for (int i = 0; i < values.Length; i++)
-                {
-                    if (values[i].IndexOf('\0') >= 0) throw new InvalidDataException("catalog.tsv 第 " + lineNumber + " 行包含无效字符。");
-                }
-                if (String.IsNullOrEmpty(values[0]) || String.IsNullOrEmpty(values[1]))
-                {
-                    throw new InvalidDataException("catalog.tsv 第 " + lineNumber + " 行缺少 id 或 Unicode 序列。");
-                }
-                if (!seen.Add(values[0])) throw new InvalidDataException("catalog.tsv 存在重复 id：" + values[0]);
-                entries.Add(new CatalogEntry(values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7]));
-            }
-            if (entries.Count == 0) throw new InvalidDataException("catalog.tsv 没有可用表情条目。");
-            return new Catalog(entries);
-        }
-
-        /// <summary>
-        /// Multiple query words are an AND query.  It searches Chinese and English labels, keywords,
-        /// literal emoji, ids, and U+ / bare hexadecimal code points.  category accepts 全部, 最新,
-        /// 最近, or an exact Chinese group name.
-        /// </summary>
-        public IList<CatalogEntry> Search(string query, string category, IEnumerable<string> recentIds)
-        {
-            List<string> terms = SplitTerms(query);
-            bool recentOnly = String.Equals(category, "最近", StringComparison.Ordinal);
-            List<CatalogEntry> candidates = new List<CatalogEntry>();
-            if (recentOnly)
-            {
-                if (recentIds != null)
-                {
-                    HashSet<string> added = new HashSet<string>(StringComparer.Ordinal);
-                    foreach (string id in recentIds)
-                    {
-                        CatalogEntry entry;
-                        if (id != null && added.Add(id) && _byId.TryGetValue(id, out entry)) candidates.Add(entry);
-                    }
-                }
-            }
-            else
-            {
-                candidates.AddRange(_entries);
-            }
-
-            List<CatalogEntry> result = new List<CatalogEntry>();
-            foreach (CatalogEntry entry in candidates)
-            {
-                if (!MatchesCategory(entry, category, recentOnly)) continue;
-                bool matches = true;
-                foreach (string term in terms)
-                {
-                    if (entry.SearchIndex.IndexOf(term, StringComparison.Ordinal) < 0)
-                    {
-                        matches = false;
-                        break;
-                    }
-                }
-                if (matches) result.Add(entry);
-            }
-            return result;
-        }
-
-        private bool MatchesCategory(CatalogEntry entry, string category, bool recentOnly)
-        {
-            if (recentOnly || String.IsNullOrEmpty(category) || category == "全部" || category == "All") return true;
-            if (category == "最新") return String.Equals(entry.Version, _latestVersion, StringComparison.Ordinal);
-            return String.Equals(entry.GroupZh, category, StringComparison.Ordinal);
-        }
-
-        private static List<string> SplitTerms(string query)
-        {
-            List<string> terms = new List<string>();
-            if (String.IsNullOrEmpty(query)) return terms;
-            StringBuilder current = new StringBuilder();
-            string folded = Fold(query);
-            for (int i = 0; i < folded.Length; i++)
-            {
-                char c = folded[i];
-                if (Char.IsWhiteSpace(c) || c == ',' || c == '，' || c == ';' || c == '；')
-                {
-                    AddTerm(terms, current);
-                }
-                else
-                {
-                    current.Append(c);
-                }
-            }
-            AddTerm(terms, current);
-            return terms;
-        }
-
-        private static void AddTerm(List<string> terms, StringBuilder value)
-        {
-            if (value.Length == 0) return;
-            string term = value.ToString();
-            value.Length = 0;
-            if (term.StartsWith("u+", StringComparison.Ordinal)) term = term.Substring(2);
-            if (term.Length > 0) terms.Add(term);
-        }
-
-        internal static string Fold(string value)
-        {
-            return (value ?? String.Empty).ToLowerInvariant();
-        }
-
-        private static string FindLatestVersion(IEnumerable<CatalogEntry> entries)
-        {
-            string latest = String.Empty;
-            foreach (CatalogEntry entry in entries)
-            {
-                if (CompareVersions(entry.Version, latest) > 0) latest = entry.Version;
-            }
-            return latest;
-        }
-
-        private static int CompareVersions(string left, string right)
-        {
-            if (String.IsNullOrEmpty(left)) return String.IsNullOrEmpty(right) ? 0 : -1;
-            if (String.IsNullOrEmpty(right)) return 1;
-            string[] a = left.Split('.');
-            string[] b = right.Split('.');
-            int length = Math.Max(a.Length, b.Length);
-            for (int i = 0; i < length; i++)
-            {
-                int av = i < a.Length ? ParseVersionPart(a[i]) : 0;
-                int bv = i < b.Length ? ParseVersionPart(b[i]) : 0;
-                if (av != bv) return av.CompareTo(bv);
-            }
-            return String.Compare(left, right, StringComparison.Ordinal);
-        }
-
-        private static int ParseVersionPart(string value)
-        {
-            int number = 0;
-            bool found = false;
-            foreach (char c in value)
-            {
-                if (c < '0' || c > '9') break;
-                found = true;
-                if (number <= 214748364) number = number * 10 + (c - '0');
-            }
-            return found ? number : 0;
-        }
-    }
-
-    /// <summary>Entry point consumed by the lifecycle host.  It owns the message loop but not installation or persistence.</summary>
     public static class PanelApplication
     {
         public static void Run(string dataRoot, EventWaitHandle stopEvent, EventWaitHandle readyEvent, bool showImmediately)
@@ -286,21 +21,21 @@ namespace AesPicker
 
             using (PickerForm form = new PickerForm(catalog, dataRoot, stopEvent))
             using (KeyboardInterceptor hook = new KeyboardInterceptor())
+            using (ApplicationContext context = new ApplicationContext())
             {
+                form.FormClosed += delegate { context.ExitThread(); };
                 form.AttachHook(hook);
                 IntPtr ignored = form.Handle; // Create the handle before hook callbacks can request BeginInvoke.
                 form.StartStopWatch();
                 if (showImmediately) form.QueueShow(NativeInput.CaptureForegroundWindow());
                 readyEvent.Set(); // Catalog and keyboard hook both succeeded.
-                Application.Run(new ApplicationContext(form));
+                Application.Run(context);
             }
         }
     }
 
     internal sealed class PickerForm : Form
     {
-        private const int TileWidth = 106;
-        private const int TileHeight = 94;
         private const int TilesPerPage = 240;
         private readonly Catalog _catalog;
         private readonly string _dataRoot;
@@ -334,6 +69,7 @@ namespace AesPicker
         private bool _controlsInitialized;
         private bool _copyStyleKnown;
         private bool _copyStyleEnabled;
+        private float _uiScale = 1F;
 
         internal PickerForm(Catalog catalog, string dataRoot, EventWaitHandle stopEvent)
         {
@@ -342,19 +78,23 @@ namespace AesPicker
             _stopEvent = stopEvent;
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
-            Text = "Apple Emoji Switcher · 最新 Emoji";
+            Text = "Emoji 面板";
+            DoubleBuffered = true;
+            string executable = System.Reflection.Assembly.GetExecutingAssembly().Location;
+            if (!String.IsNullOrEmpty(executable) && File.Exists(executable))
+                Icon = Icon.ExtractAssociatedIcon(executable);
             StartPosition = FormStartPosition.CenterScreen;
             MinimumSize = new Size(610, 420);
-            Size = new Size(790, 610);
+            Size = new Size(744, 540);
             KeyPreview = true;
             ShowInTaskbar = false;
-            Font = new Font("Microsoft YaHei UI", 9F);
+            Font = PickerTheme.UiFont;
             BackColor = PickerTheme.Surface;
             ForeColor = PickerTheme.Text;
 
             TableLayoutPanel layout = new TableLayoutPanel();
             layout.Dock = DockStyle.Fill;
-            layout.Padding = new Padding(12, 10, 12, 10);
+            layout.Padding = new Padding(14, 12, 14, 10);
             layout.ColumnCount = 1;
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             layout.RowCount = 6;
@@ -372,36 +112,38 @@ namespace AesPicker
             header.ColumnCount = 2;
             header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            header.Margin = new Padding(0, 0, 0, 6);
+            header.Margin = new Padding(0, 0, 0, 8);
             Label title = new Label();
             title.AutoSize = true;
-            title.Text = "表情面板";
-            title.Font = new Font("Microsoft YaHei UI", 11.5f, FontStyle.Bold);
+            title.Text = "表情";
+            title.Font = PickerTheme.TitleFont;
+            title.Margin = new Padding(0);
             title.ForeColor = PickerTheme.Text;
             Label hints = new Label();
             hints.AutoSize = true;
             hints.Text = "Enter 输入 · Ctrl+C 复制 · Esc 收起";
-            hints.ForeColor = PickerTheme.TextMuted;
+            hints.ForeColor = PickerTheme.TextFaint;
+            hints.Font = PickerTheme.SmallFont;
             hints.Anchor = AnchorStyles.Right | AnchorStyles.Bottom;
             hints.Margin = new Padding(12, 0, 0, 3);
             header.Controls.Add(title, 0, 0);
             header.Controls.Add(hints, 1, 0);
             layout.Controls.Add(header, 0, 0);
 
-            Panel searchBox = new Panel();
-            searchBox.AutoSize = true;
+            SearchBoxPanel searchBox = new SearchBoxPanel();
+            searchBox.Height = 42;
             searchBox.Dock = DockStyle.Fill;
-            searchBox.BackColor = PickerTheme.SurfaceRaised;
-            searchBox.BorderStyle = BorderStyle.FixedSingle;
-            searchBox.Padding = new Padding(8, 5, 8, 5);
+            searchBox.Padding = new Padding(13, 9, 13, 8);
             searchBox.Margin = new Padding(0, 0, 0, 8);
             _search = new TextBox();
-            _search.Dock = DockStyle.Top;
+            _search.Dock = DockStyle.Fill;
             _search.BorderStyle = BorderStyle.None;
             _search.BackColor = PickerTheme.SurfaceRaised;
             _search.ForeColor = PickerTheme.Text;
-            _search.Font = new Font("Microsoft YaHei UI", 11.0f);
-            _search.PlaceholderTextCompat("搜索中文、英文、关键词或码位（多个词同时匹配）");
+            _search.Font = PickerTheme.SearchFont;
+            _search.PlaceholderTextCompat("搜索中文、英文、关键词或码位，多个词同时匹配");
+            _search.Enter += delegate { searchBox.Invalidate(); };
+            _search.Leave += delegate { searchBox.Invalidate(); };
             _search.TextChanged += delegate { _page = 0; RebuildGrid(); };
             searchBox.Controls.Add(_search);
             layout.Controls.Add(searchBox, 0, 1);
@@ -410,14 +152,18 @@ namespace AesPicker
             _categories.AutoSize = true;
             _categories.WrapContents = true;
             _categories.Dock = DockStyle.Top;
-            _categories.Padding = new Padding(0, 2, 0, 0);
-            _categories.Margin = new Padding(0, 0, 0, 6);
+            _categories.Padding = new Padding(0);
+            _categories.Margin = new Padding(0, 0, 0, 4);
             layout.Controls.Add(_categories, 0, 2);
             BuildCategories();
 
             _notice = new Label();
-            _notice.AutoSize = true;
-            _notice.MaximumSize = new Size(740, 0);
+            _notice.AutoSize = false;
+            _notice.Height = 20;
+            _notice.Dock = DockStyle.Fill;
+            _notice.AutoEllipsis = true;
+            _notice.Font = PickerTheme.SmallFont;
+            _notice.TextAlign = ContentAlignment.MiddleLeft;
             _notice.ForeColor = PickerTheme.TextMuted;
             _notice.Padding = new Padding(2, 0, 2, 2);
             _notice.Text = "输入后如显示为方框，说明目标应用当前字体未覆盖该表情。";
@@ -427,11 +173,11 @@ namespace AesPicker
             _grid.Dock = DockStyle.Fill;
             _grid.AutoScroll = true;
             _grid.WrapContents = true;
-            _grid.Padding = new Padding(6);
-            _grid.BorderStyle = BorderStyle.FixedSingle;
-            _grid.BackColor = PickerTheme.SurfaceRaised;
-            _grid.Margin = new Padding(0, 2, 0, 2);
-            _grid.Resize += delegate { RefreshSelection(); };
+            _grid.Padding = new Padding(5, 3, 5, 3);
+            _grid.BorderStyle = BorderStyle.None;
+            _grid.BackColor = PickerTheme.Surface;
+            _grid.Margin = new Padding(0, 2, 0, 4);
+            _grid.Resize += delegate { ResizeEmptyState(); RefreshSelection(); };
             layout.Controls.Add(_grid, 0, 4);
 
             TableLayoutPanel footer = new TableLayoutPanel();
@@ -440,9 +186,9 @@ namespace AesPicker
             footer.ColumnCount = 1;
             footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             footer.RowCount = 2;
-            footer.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
+            footer.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
             footer.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            footer.Margin = new Padding(0, 6, 0, 0);
+            footer.Margin = new Padding(0, 2, 0, 0);
 
             _details = new Label();
             _details.AutoSize = false;
@@ -450,7 +196,9 @@ namespace AesPicker
             _details.Dock = DockStyle.Fill;
             _details.Name = "selectionDetails";
             _details.ForeColor = PickerTheme.TextMuted;
-            _details.Margin = new Padding(2, 2, 2, 2);
+            _details.Font = PickerTheme.SmallFont;
+            _details.TextAlign = ContentAlignment.MiddleLeft;
+            _details.Margin = new Padding(0);
             footer.Controls.Add(_details, 0, 0);
 
             _commands = new FlowLayoutPanel();
@@ -460,13 +208,13 @@ namespace AesPicker
             _commands.FlowDirection = FlowDirection.RightToLeft;
             _commands.Margin = new Padding(0);
             Button close = new Button();
-            close.Text = "关闭 (Esc)";
+            close.Text = "关闭";
             close.AutoSize = true;
             PickerTheme.StyleCommandButton(close);
             close.Click += delegate { HidePanel(); };
             _commands.Controls.Add(close);
             _native = new Button();
-            _native.Text = "返回原生面板";
+            _native.Text = "原生面板";
             _native.AutoSize = true;
             PickerTheme.StyleCommandButton(_native);
             _native.Click += delegate { ReturnToNativePanel(); };
@@ -495,10 +243,9 @@ namespace AesPicker
             {
                 int contentWidth = Math.Max(300, layout.ClientSize.Width - layout.Padding.Horizontal - 8);
                 _categories.MaximumSize = new Size(contentWidth, 0);
-                _notice.MaximumSize = new Size(contentWidth, 0);
             };
 
-            _toolTip = new ToolTip();
+            _toolTip = new ToolTip { AutoPopDelay = 8000, InitialDelay = 250, ReshowDelay = 120 };
             _releaseTimer = new System.Windows.Forms.Timer();
             _releaseTimer.Interval = 20;
             _releaseTimer.Tick += ReleaseTimerTick;
@@ -614,11 +361,11 @@ namespace AesPicker
 
         private void AddCategory(string name)
         {
-            Button button = new Button();
+            Button button = new CategoryPillButton();
             button.Text = name;
             button.AutoSize = true;
             button.Tag = name;
-            button.Margin = new Padding(0, 0, 6, 4);
+            button.Margin = new Padding(0, 0, 6, 6);
             PickerTheme.StyleCategoryButton(button, String.Equals(name, _category, StringComparison.Ordinal));
             button.Click += delegate(object sender, EventArgs args)
             {
@@ -652,6 +399,7 @@ namespace AesPicker
                 {
                     CatalogEntry entry = entries[entryIndex];
                     EmojiTileButton tile = new EmojiTileButton(entry, LoadPreview(entry));
+                    if (Math.Abs(_uiScale - 1F) > 0.01F) tile.Scale(new SizeF(_uiScale, _uiScale));
                     tile.Click += TileClick;
                     tile.Enter += TileEnter;
                     _toolTip.SetToolTip(tile, entry.DisplayName + "\r\n" + entry.CodePoints);
@@ -668,6 +416,15 @@ namespace AesPicker
                         _notice.Text = "没有找到匹配的表情。可减少关键词，或切换到「全部」分类。";
                     else
                         _notice.Text = "这个分类暂时没有可显示的表情。";
+                    Label empty = new Label();
+                    empty.AutoSize = false;
+                    empty.Font = PickerTheme.UiFont;
+                    empty.ForeColor = PickerTheme.TextMuted;
+                    empty.TextAlign = ContentAlignment.MiddleCenter;
+                    empty.Margin = new Padding(0);
+                    empty.Text = query.Length > 0 ? "没有找到相关表情\r\n试试更短的词，或切换到「全部」" : _notice.Text;
+                    empty.Size = new Size(Math.Max(100, _grid.ClientSize.Width - 16), Math.Max(80, _grid.ClientSize.Height - 12));
+                    _grid.Controls.Add(empty);
                 }
                 else
                 {
@@ -684,18 +441,21 @@ namespace AesPicker
             RefreshSelection();
         }
 
+        private void ResizeEmptyState()
+        {
+            if (_grid != null && _tiles.Count == 0 && _grid.Controls.Count == 1)
+                _grid.Controls[0].Size = new Size(Math.Max(100, _grid.ClientSize.Width - 16), Math.Max(80, _grid.ClientSize.Height - 12));
+        }
+
+        protected override void ScaleControl(SizeF factor, BoundsSpecified specified)
+        {
+            _uiScale *= factor.Width;
+            base.ScaleControl(factor, specified);
+        }
+
         private Image LoadPreview(CatalogEntry entry)
         {
-            string path = Path.Combine(_dataRoot, "images", entry.Id + ".png");
-            if (!File.Exists(path)) return null;
-            try
-            {
-                using (Image image = Image.FromFile(path)) return new Bitmap(image);
-            }
-            catch (Exception)
-            {
-                return null;
-            }
+            return PickerAssets.LoadImage(_dataRoot, entry.Id);
         }
 
         private void UpdateCategoryButtons()
@@ -802,14 +562,32 @@ namespace AesPicker
             }
             if (e.KeyCode == Keys.Enter && SelectedEntry != null)
             {
+                if (!_search.Focused && !_grid.ContainsFocus && ActiveControl != null) return;
                 e.SuppressKeyPress = true;
                 InsertSelected();
                 return;
             }
             if (e.Control && e.KeyCode == Keys.C && SelectedEntry != null)
             {
+                if (_search.Focused && _search.SelectionLength > 0) return;
                 e.SuppressKeyPress = true;
                 CopySelected();
+                return;
+            }
+            if (e.KeyCode == Keys.PageDown && _nextPage.Enabled)
+            {
+                e.SuppressKeyPress = true;
+                _page++;
+                RebuildGrid();
+                if (_tiles.Count > 0) _tiles[0].Focus();
+                return;
+            }
+            if (e.KeyCode == Keys.PageUp && _previousPage.Enabled)
+            {
+                e.SuppressKeyPress = true;
+                _page--;
+                RebuildGrid();
+                if (_tiles.Count > 0) _tiles[0].Focus();
                 return;
             }
             int offset = 0;
@@ -817,10 +595,24 @@ namespace AesPicker
             else if (e.KeyCode == Keys.Right) offset = 1;
             else if (e.KeyCode == Keys.Up) offset = -ColumnsPerRow();
             else if (e.KeyCode == Keys.Down) offset = ColumnsPerRow();
+            if (_search.Focused && (e.KeyCode == Keys.Left || e.KeyCode == Keys.Right)) return;
             if (offset != 0 && _tiles.Count > 0)
             {
                 e.SuppressKeyPress = true;
-                _selectedIndex = Math.Max(0, Math.Min(_tiles.Count - 1, _selectedIndex + offset));
+                int next = _selectedIndex + offset;
+                if (next >= _tiles.Count && _nextPage.Enabled)
+                {
+                    _page++;
+                    RebuildGrid();
+                }
+                else if (next < 0 && _previousPage.Enabled)
+                {
+                    _page--;
+                    RebuildGrid();
+                    _selectedIndex = _tiles.Count - 1;
+                }
+                else _selectedIndex = Math.Max(0, Math.Min(_tiles.Count - 1, next));
+                if (_selectedIndex >= 0) _tiles[_selectedIndex].Focus();
                 RefreshSelection();
             }
         }
@@ -852,7 +644,7 @@ namespace AesPicker
             _native.Enabled = _targetWindow != IntPtr.Zero;
             if (entry == null)
             {
-                _details.Text = "方向键选择 · Enter 输入 · Ctrl+C 复制 · Esc 收起";
+                _details.Text = "方向键选择 · Enter 输入";
             }
             else
             {
@@ -878,23 +670,72 @@ namespace AesPicker
         private NotifyIcon CreateTrayIcon()
         {
             ContextMenuStrip menu = new ContextMenuStrip();
-            ToolStripMenuItem show = new ToolStripMenuItem("显示表情面板");
+            ToolStripMenuItem show = new ToolStripMenuItem("打开 Emoji 面板");
             show.Click += delegate { QueueShow(NativeInput.CaptureForegroundWindow()); };
             ToolStripMenuItem native = new ToolStripMenuItem("返回原生面板");
             native.Click += delegate { ReturnToNativePanel(); };
+            ToolStripMenuItem startup = new ToolStripMenuItem("登录时自动启动");
+            bool startupBusy = false;
+            menu.Opening += delegate { if (!startupBusy) startup.Checked = Lifecycle.IsEnabled(); };
+            startup.Click += delegate
+            {
+                if (startupBusy) return;
+                bool enabled = !Lifecycle.IsEnabled();
+                startupBusy = true;
+                startup.Enabled = false;
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    ControllerResult result = Lifecycle.ConfigureStartup(enabled);
+                    if (IsDisposed || !IsHandleCreated) return;
+                    try
+                    {
+                        BeginInvoke(new MethodInvoker(delegate
+                        {
+                            startupBusy = false;
+                            startup.Enabled = true;
+                            startup.Checked = Lifecycle.IsEnabled();
+                            _notice.Text = result.Success
+                                ? (enabled ? "已开启登录时自动启动" : "已取消登录时自动启动")
+                                : result.Message;
+                            if (!result.Success) _tray.ShowBalloonTip(4000, "自动启动", result.Message, ToolTipIcon.Warning);
+                        }));
+                    }
+                    catch (InvalidOperationException) { }
+                });
+            };
             ToolStripMenuItem exit = new ToolStripMenuItem("退出");
             exit.Click += delegate { _exitRequested = true; Close(); };
             menu.Items.Add(show);
+            menu.Items.Add(startup);
             menu.Items.Add(native);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(exit);
             NotifyIcon tray = new NotifyIcon();
-            tray.Text = "Apple Emoji Switcher";
-            tray.Icon = SystemIcons.Information;
+            tray.Text = "Emoji 面板（按 Win+. 呼出）";
+            tray.Icon = Icon;
             tray.Visible = true;
             tray.ContextMenuStrip = menu;
             tray.DoubleClick += delegate { QueueShow(NativeInput.CaptureForegroundWindow()); };
             return tray;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (_releaseTimer != null) _releaseTimer.Dispose();
+                if (_stopTimer != null) _stopTimer.Dispose();
+                if (_showTimer != null) _showTimer.Dispose();
+                if (_toolTip != null) _toolTip.Dispose();
+                if (_tray != null)
+                {
+                    _tray.Visible = false;
+                    if (_tray.ContextMenuStrip != null) _tray.ContextMenuStrip.Dispose();
+                    _tray.Dispose();
+                }
+                if (_showEvent != null) _showEvent.Dispose();
+            }
+            base.Dispose(disposing);
         }
 
         private void FormClosingHandler(object sender, FormClosingEventArgs e)
@@ -909,158 +750,7 @@ namespace AesPicker
             _stopTimer.Stop();
             _showTimer.Stop();
             _tray.Visible = false;
-            _tray.Dispose();
-            if (_showEvent != null) _showEvent.Dispose();
         }
-    }
-
-    /// <summary>Calm light-neutral palette (blue #2563EB accent) shared by the picker chrome. Presentation only.</summary>
-    internal static class PickerTheme
-    {
-        internal static readonly Color Accent = Color.FromArgb(37, 99, 235);
-        internal static readonly Color AccentHover = Color.FromArgb(29, 78, 216);
-        internal static readonly Color AccentSoft = Color.FromArgb(232, 240, 254);
-        internal static readonly Color AccentSoftHover = Color.FromArgb(219, 232, 253);
-        internal static readonly Color Surface = Color.FromArgb(245, 246, 248);
-        internal static readonly Color SurfaceRaised = Color.White;
-        internal static readonly Color SurfaceMuted = Color.FromArgb(236, 238, 241);
-        internal static readonly Color SurfaceMutedHover = Color.FromArgb(226, 230, 236);
-        internal static readonly Color Border = Color.FromArgb(211, 216, 224);
-        internal static readonly Color Text = Color.FromArgb(31, 41, 55);
-        internal static readonly Color TextMuted = Color.FromArgb(95, 105, 120);
-
-        internal static void StyleCategoryButton(Button button, bool selected)
-        {
-            button.FlatStyle = FlatStyle.Flat;
-            button.FlatAppearance.BorderSize = 0;
-            button.Padding = new Padding(10, 3, 10, 3);
-            if (selected)
-            {
-                button.BackColor = Accent;
-                button.ForeColor = Color.White;
-                button.FlatAppearance.MouseOverBackColor = AccentHover;
-                button.FlatAppearance.MouseDownBackColor = AccentHover;
-            }
-            else
-            {
-                button.BackColor = SurfaceMuted;
-                button.ForeColor = Text;
-                button.FlatAppearance.MouseOverBackColor = SurfaceMutedHover;
-                button.FlatAppearance.MouseDownBackColor = AccentSoft;
-            }
-        }
-
-        internal static void StyleCommandButton(Button button)
-        {
-            button.FlatStyle = FlatStyle.Flat;
-            button.BackColor = SurfaceRaised;
-            button.ForeColor = Text;
-            button.FlatAppearance.BorderColor = Border;
-            button.FlatAppearance.BorderSize = 1;
-            button.FlatAppearance.MouseOverBackColor = AccentSoft;
-            button.FlatAppearance.MouseDownBackColor = AccentSoftHover;
-            button.Padding = new Padding(10, 3, 10, 3);
-        }
-
-        internal static void StylePrimaryButton(Button button, bool enabled)
-        {
-            button.FlatStyle = FlatStyle.Flat;
-            button.FlatAppearance.BorderSize = 1;
-            button.Padding = new Padding(12, 3, 12, 3);
-            if (enabled)
-            {
-                button.BackColor = Accent;
-                button.ForeColor = Color.White;
-                button.FlatAppearance.BorderColor = Accent;
-                button.FlatAppearance.MouseOverBackColor = AccentHover;
-                button.FlatAppearance.MouseDownBackColor = AccentHover;
-            }
-            else
-            {
-                // Disabled flat buttons are drawn with GrayText, so keep a quiet neutral surface for contrast.
-                button.BackColor = SurfaceMuted;
-                button.ForeColor = TextMuted;
-                button.FlatAppearance.BorderColor = Border;
-                button.FlatAppearance.MouseOverBackColor = SurfaceMuted;
-                button.FlatAppearance.MouseDownBackColor = SurfaceMuted;
-            }
-        }
-    }
-
-    internal sealed class EmojiTileButton : Button
-    {
-        private static readonly Font PreviewFont = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular);
-        private static readonly Font SequenceFont = new Font("Segoe UI Emoji", 22.0f, FontStyle.Regular);
-        private readonly Image _preview;
-        private bool _selected;
-
-        internal EmojiTileButton(CatalogEntry entry, Image preview)
-        {
-            Entry = entry;
-            _preview = preview;
-            Size = new Size(106, 94);
-            Margin = new Padding(3);
-            FlatStyle = FlatStyle.Flat;
-            FlatAppearance.BorderSize = 1;
-            TextImageRelation = TextImageRelation.ImageAboveText;
-            ImageAlign = ContentAlignment.MiddleCenter;
-            TextAlign = ContentAlignment.BottomCenter;
-            Font = preview == null ? SequenceFont : PreviewFont;
-            if (preview != null)
-            {
-                Image = preview;
-                string label = String.IsNullOrEmpty(entry.NameZh) ? entry.NameEn : entry.NameZh;
-                Text = label.Length > 8 ? label.Substring(0, 7) + "…" : label;
-            }
-            else
-            {
-                Text = entry.Sequence;
-            }
-            ApplyState(false);
-            AccessibleName = entry.DisplayName;
-        }
-
-        internal CatalogEntry Entry { get; private set; }
-        internal bool HasPngPreview { get { return _preview != null; } }
-        internal bool Selected
-        {
-            get { return _selected; }
-            set
-            {
-                if (_selected == value) return;
-                _selected = value;
-                ApplyState(value);
-            }
-        }
-
-        private void ApplyState(bool selected)
-        {
-            if (selected)
-            {
-                BackColor = PickerTheme.AccentSoft;
-                FlatAppearance.BorderColor = PickerTheme.Accent;
-                FlatAppearance.BorderSize = 2;
-                FlatAppearance.MouseOverBackColor = PickerTheme.AccentSoft;
-                FlatAppearance.MouseDownBackColor = PickerTheme.AccentSoftHover;
-            }
-            else
-            {
-                BackColor = PickerTheme.SurfaceRaised;
-                FlatAppearance.BorderColor = PickerTheme.Border;
-                FlatAppearance.BorderSize = 1;
-                FlatAppearance.MouseOverBackColor = PickerTheme.AccentSoft;
-                FlatAppearance.MouseDownBackColor = PickerTheme.AccentSoftHover;
-            }
-            ForeColor = PickerTheme.Text;
-            Invalidate();
-        }
-
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing && _preview != null) _preview.Dispose();
-            base.Dispose(disposing);
-        }
-
     }
 
     internal static class TextBoxCompatibilityExtensions

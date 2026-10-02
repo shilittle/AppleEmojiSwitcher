@@ -164,7 +164,7 @@ function Invoke-AesPanelController {
 
     $controller = Resolve-AesPanelControllerPath -PackageRoot $PackageRoot -Command $Command
     if ([string]::IsNullOrWhiteSpace($controller)) {
-        $message = '增强面板组件缺失，请重新解压完整的 v1.3.0 面板包。'
+        $message = '增强面板组件缺失，请重新解压完整的面板包。'
         return New-AesPanelResult -Command $Command -Message $message -FailureReason 'controller_missing'
     }
 
@@ -220,7 +220,7 @@ function Start-AesPanelControllerProcess {
 
     $controller = Resolve-AesPanelControllerPath -PackageRoot $PackageRoot -Command $Command
     if ([string]::IsNullOrWhiteSpace($controller)) {
-        throw '增强面板组件缺失，请重新解压完整的 v1.3.0 面板包。'
+        throw '增强面板组件缺失，请重新解压完整的面板包。'
     }
     $outputParent = Split-Path -Parent ([IO.Path]::GetFullPath($OutputPath))
     $errorParent = Split-Path -Parent ([IO.Path]::GetFullPath($ErrorPath))

@@ -11,6 +11,7 @@ namespace AesPicker
             string command = "status";
             bool json = false;
             bool background = false;
+            bool explicitCommand = false;
             int cleanupParentProcessId = 0;
             string cleanupToken = null;
             int i;
@@ -18,6 +19,7 @@ namespace AesPicker
             if (args != null && args.Length > 0 && !args[0].StartsWith("--", StringComparison.Ordinal))
             {
                 command = args[0].ToLowerInvariant();
+                explicitCommand = true;
                 i = 1;
             }
             else
@@ -51,6 +53,15 @@ namespace AesPicker
                 {
                     return WriteFailure(command, json, "invalid_argument", "不支持的参数：" + args[i]);
                 }
+            }
+
+            // A resource-backed release is a panel application when launched
+            // by double-click.  Keep the legacy implicit status behavior for
+            // a redirected "--json" invocation, while explicit commands keep
+            // their existing machine protocol.
+            if (!explicitCommand && !json)
+            {
+                return RunPanel(true, false, false);
             }
 
             if (string.Equals(command, "run", StringComparison.OrdinalIgnoreCase))

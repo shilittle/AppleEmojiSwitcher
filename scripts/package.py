@@ -1,7 +1,7 @@
-"""Build GUI / lightweight CLI / offline Panel ZIPs from the same source tree.
+"""Build runtime ZIPs, the complete source ZIP, and a standalone offline EXE.
 
 Usage: python scripts/package.py --variant all [--output-dir dist]
-Only the GUI build includes the renderer, builder and development material.
+Development inputs are shipped once in the source ZIP, separately from runtime.
 """
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ import argparse
 import hashlib
 import json
 import re
+import subprocess
+import sys
 from pathlib import Path
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
@@ -24,20 +26,10 @@ PANEL_SHARED = ('panel.cmd', 'AppleEmojiSwitcher.Panel.ps1', 'lib/Panel.ps1', 'l
 
 def panel_members(root: Path) -> dict[str, bytes]:
     members = {name: read_source(root, name) for name in PANEL_SHARED}
-    data_root = root / 'picker/data'
-    report = json.loads(read_source(root, 'picker/data/preview-report.json'))
-    rows = read_source(root, 'picker/data/catalog.tsv').decode('utf-8-sig').splitlines()
-    ids = {row.split('\t')[0] for row in rows}
-    if len(rows) != 3963 or len(ids) != len(rows) or ids != {r['id'] for r in report['images']}:
-        raise ValueError('Picker catalog and preview manifest differ')
-    for item in report['images']:
-        data = read_source(root, 'picker/data/images/' + item['id'] + '.png')
-        if hashlib.sha256(data).hexdigest() != item['sha256']:
-            raise ValueError('Picker preview checksum mismatch: ' + item['id'])
-    for path in sorted(data_root.rglob('*')):
-        if path.is_file():
-            relative = path.relative_to(data_root).as_posix()
-            members['bin/picker-data/' + relative] = read_source(root, 'picker/data/' + relative)
+    if b'AesPicker.Assets' not in members['bin/PanelController.exe']:
+        raise ValueError('PanelController.exe lacks embedded assets; run scripts/build-picker.py')
+    for name in ('LICENSE.txt', 'NOTO-LICENSE.txt'):
+        members['licenses/' + name] = read_source(root, 'picker/data/' + name)
     return members
 
 
@@ -49,6 +41,8 @@ def read_source(root: Path, relative: str) -> bytes:
 
 
 def package_members(root: Path, variant: str) -> dict[str, bytes]:
+    if variant == 'source':
+        return source_members(root)
     if variant == 'panel':
         members = panel_members(root)
         members['README.md'] = read_source(root, 'docs/PANEL.md')
@@ -66,22 +60,45 @@ def package_members(root: Path, variant: str) -> dict[str, bytes]:
     names = ['AppleEmojiSwitcher.ps1', 'AppleEmojiSwitcher.Cli.ps1', 'aes.cmd', '启动.vbs',
              'panel.cmd', 'AppleEmojiSwitcher.Panel.ps1',
              '应用显示验收.html', 'fonts.lock.json', 'VERSION', 'README.md', 'VALIDATION.md',
-             'SOURCES.md', 'THIRD_PARTY.md', 'CHANGELOG.md', '.gitattributes', '.gitignore',
-             'docs/images/windows-vs-apple.png']
-    suffixes = {'.py', '.ps1', '.psm1', '.cs', '.c', '.cpp', '.h', '.cmd', '.md', '.json', '.tsv', '.txt', '.html', '.manifest'}
-    for folder in ('builder', 'lib', 'native', 'tests', 'scripts', 'docs'):
+             'SOURCES.md', 'THIRD_PARTY.md', 'CHANGELOG.md',
+             'docs/images/windows-vs-apple.png', 'docs/images/panel-1.4.0.png']
+    suffixes = {'.py', '.ps1', '.psm1', '.cs', '.md', '.json', '.txt', '.html', '.png'}
+    for folder in ('builder', 'lib'):
         names.extend(path.relative_to(root).as_posix() for path in (root / folder).rglob('*')
                      if path.is_file() and path.suffix in suffixes
                      and not {'__pycache__', '.build', '.analysis'} & set(path.parts))
+    names.extend(('docs/CLI.md', 'docs/PANEL.md', 'docs/面板验收.html',
+                  'docs/images/windows-vs-apple.json'))
     names.append('bin/EmojiRender.exe')
     members = {name: read_source(root, name) for name in sorted(set(names))}
     members.update(panel_members(root))
-    # Include offline source data so catalog regeneration remains reproducible.
-    for path in (root / 'picker').rglob('*'):
-        if path.is_file() and 'images' not in path.parts:
-            name = path.relative_to(root).as_posix()
-            members[name] = read_source(root, name)
     return members
+
+
+def source_members(root: Path) -> dict[str, bytes]:
+    """A rebuildable source tree, including original previews, without binaries/caches."""
+    names = ['AppleEmojiSwitcher.ps1', 'AppleEmojiSwitcher.Cli.ps1', 'aes.cmd', '启动.vbs',
+             'panel.cmd', 'AppleEmojiSwitcher.Panel.ps1', '表情面板.vbs',
+             '应用显示验收.html', 'fonts.lock.json', 'VERSION', 'README.md', 'VALIDATION.md',
+             'SOURCES.md', 'THIRD_PARTY.md', 'CHANGELOG.md', '.gitattributes', '.gitignore']
+    suffixes = {'.py', '.ps1', '.psm1', '.cs', '.c', '.cpp', '.h', '.cmd', '.md', '.json',
+                '.tsv', '.txt', '.html', '.manifest', '.png', '.ico'}
+    excluded = {'__pycache__', '.build', '.analysis'}
+    for folder in ('builder', 'lib', 'native', 'tests', 'scripts', 'docs', 'picker'):
+        names.extend(path.relative_to(root).as_posix() for path in (root / folder).rglob('*')
+                     if path.is_file() and path.suffix in suffixes and not excluded.intersection(path.parts))
+    return {name: read_source(root, name) for name in sorted(set(names))}
+
+
+def standalone(root: Path, output: Path, version: str) -> dict:
+    data = read_source(root, 'bin/PanelController.exe')
+    if b'AesPicker.Assets' not in data:
+        raise ValueError('Standalone EXE requires embedded assets')
+    target = output / f'AppleEmojiPanel-{version}.exe'
+    target.write_bytes(data)
+    checksum = hashlib.sha256(data).hexdigest()
+    target.with_suffix('.exe.sha256').write_text(checksum + '  ' + target.name + '\n', encoding='ascii')
+    return {'variant': 'exe', 'archive': str(target), 'files': 1, 'bytes': len(data), 'sha256': checksum}
 
 
 def build(root: Path, output: Path, version: str, variant: str) -> dict:
@@ -90,7 +107,7 @@ def build(root: Path, output: Path, version: str, variant: str) -> dict:
                        for name, data in sorted(members.items()))
     members['manifest.sha256'] = manifest.encode('utf-8')
     prefix = {'cli': 'AppleEmojiSwitcher-CLI', 'panel': 'AppleEmojiSwitcher-Panel',
-              'gui': 'AppleEmojiSwitcher'}[variant]
+              'gui': 'AppleEmojiSwitcher', 'source': 'AppleEmojiSwitcher-Source'}[variant]
     archive = output / f'{prefix}-{version}.zip'
     with ZipFile(archive, 'w', ZIP_DEFLATED, compresslevel=9) as bundle:
         for name, data in sorted(members.items()):
@@ -118,16 +135,19 @@ def main() -> None:
     root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output-dir', type=Path, default=root / 'dist')
-    parser.add_argument('--variant', choices=('gui', 'cli', 'panel', 'all'), default='gui')
+    parser.add_argument('--variant', choices=('gui', 'cli', 'panel', 'source', 'exe', 'all'), default='all')
     args = parser.parse_args()
     version = read_source(root, 'VERSION').decode('utf-8-sig').strip()
     if not re.fullmatch(r'\d+\.\d+\.\d+(?:-[a-zA-Z0-9.]+)?', version):
         raise ValueError('Invalid VERSION')
     output = args.output_dir.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    variants = ('gui', 'cli', 'panel') if args.variant == 'all' else (args.variant,)
+    variants = ('gui', 'cli', 'panel', 'source', 'exe') if args.variant == 'all' else (args.variant,)
+    if set(variants).intersection({'gui', 'panel', 'exe'}):
+        subprocess.run([sys.executable, str(root / 'scripts/build-picker.py')], check=True, cwd=root)
     for variant in variants:
-        print(json.dumps(build(root, output, version, variant), ensure_ascii=False))
+        result = standalone(root, output, version) if variant == 'exe' else build(root, output, version, variant)
+        print(json.dumps(result, ensure_ascii=False))
 
 
 if __name__ == '__main__':
