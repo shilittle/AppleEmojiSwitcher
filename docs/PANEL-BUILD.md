@@ -1,56 +1,52 @@
-# 面板构建与发布
+# 构建桌面应用与增强面板
 
-面板使用 Windows 自带的 .NET Framework 4.5+、WinForms 和 Win32 API。用户只需一个 EXE；Python 和 Pillow 仅在开发机器构建时使用。
+在 Windows 10/11 x64 源码根目录构建。主程序和浮窗都使用 C# 5 与 Windows 自带的 .NET Framework 4.x WPF，编译使用 Framework 的 `csc.exe`。准备 Python 及 Pillow 即可编译这两个 EXE。运行桌面后端或 PowerShell 脚本时使用 64 位 Windows PowerShell 5.1，中文 PowerShell 源文件保存为 UTF-8 BOM。
 
-## 构建
-
-在 Windows 源码目录运行：
+## 编译
 
 ```powershell
 python -m pip install Pillow
+python scripts/build-desktop.py
 python scripts/build-picker.py
-python scripts/package.py --variant exe
 ```
 
-`native/picker/build-picker.cmd` 调用同一个 Python 构建入口。`VERSION` 是程序集版本与发布文件名的共同来源。面板构建无需安装 .NET SDK、恢复 NuGet 包或下载字体。生成全部发布包时，先在安装了 MSVC 的机器上运行 `native/build-EmojiRender.cmd` 构建完整字体管理器的原生渲染工具，再运行 `python scripts/package.py --variant all`。
+- `scripts/build-desktop.py` 在根目录生成 `AppleEmojiSwitcher.exe`。窗口与后台调用位于 `native/desktop/`，字体状态、资源准备及系统事务由 `AppleEmojiSwitcher.ps1` 和 `lib/` 执行。
+- `scripts/build-picker.py` 生成 `bin/PanelController.exe`，也可通过 `native/picker/build-picker.cmd` 调用。`native/picker/` 处理目录、搜索、收藏、浮窗定位、输入和面板生命周期。
+- 两个程序嵌入 `native/views/` 的 WPF 界面，共用主题和偏好读取代码。面板会校验 `picker/data/` 的目录和原始预览，将压缩预览、目录和许可嵌入 `AesPicker.Assets`，运行时直接读取。两个 EXE 均从 `VERSION` 取得版本。
 
-构建首先核验原始预览清单，将目录、预览与许可打成嵌入资源，然后调用 Windows Framework C# 编译器生成 `bin/PanelController.exe`。资源直接从程序集读取，不在运行时释放数千个文件。构建缓存同时核对输入与输出内容；资源或代码变化会重新构建，输出损坏也不能命中缓存。
+完整包使用 `bin/EmojiRender.exe` 做字体绘制。需要重新编译时，安装含 x64 工具和 Windows SDK 的 MSVC Build Tools，确保 `bin\` 目录存在，再运行 `native\build-EmojiRender.cmd`。绘制工具的参数见 [渲染器说明](../native/README.md)。
 
-## 组件边界
+## 本地打包
 
-- `Catalog.cs`：目录模型、序列保真、搜索与分类。
-- `PanelUi.cs`：窗口、网格、键盘选择与界面状态。
-- `PickerAssets.cs`：嵌入资源与开发时散文件读取。
-- `NativeInput.cs`：快捷键、目标窗口、Unicode 输入。
-- `Lifecycle.cs`：单实例、当前用户安装、登录启动、停用和卸载。
-- `Program.cs`：EXE 入口与 JSON 控制协议。
+```powershell
+python scripts/package.py --variant exe
+python scripts/package.py --variant all
+```
 
-## 发布产物
+按用途运行其中一条即可，默认写入 `dist\`。打包脚本按产物需要调用桌面与面板构建，GUI 及离线包还需要已有的 `bin/EmojiRender.exe` 和 README 实图。
 
-| 文件 | 内容 |
+| `--variant` | 产物 |
 | --- | --- |
-| `AppleEmojiPanel-版本.exe` | 双击即用的独立离线面板 |
-| `AppleEmojiSwitcher-Panel-版本.zip` | 面板、传统脚本入口和使用说明 |
-| `AppleEmojiSwitcher-版本.zip` | 字体管理 GUI、CLI 与面板的运行包 |
-| `AppleEmojiSwitcher-CLI-版本.zip` | 原有极简字体管理 CLI |
-| `AppleEmojiSwitcher-Source-版本.zip` | 完整源码、原始预览、固定数据和构建测试工具 |
-| `AppleEmojiSwitcher-Offline-版本.zip` | GUI、CLI、面板及全部固定字体和运行资源 |
-| `AppleEmojiSwitcher-Offline-Setup-版本.exe` | 同一离线载荷的中文安装向导，使用 LZMA 压缩 |
+| `exe` | `AppleEmojiPanel-2.0.0.exe`，独立离线面板 |
+| `gui` | `AppleEmojiSwitcher-2.0.0.zip`，主程序、CLI、字体构建与增强面板 |
+| `cli` | `AppleEmojiSwitcher-CLI-2.0.0.zip`，极简字体 CLI |
+| `panel` | `AppleEmojiSwitcher-Panel-2.0.0.zip`，面板与脚本入口 |
+| `source` | `AppleEmojiSwitcher-Source-2.0.0.zip`，源码、原始预览和构建测试工具 |
+| `offline` | `AppleEmojiSwitcher-Offline-2.0.0.zip`，GUI 包与全部锁定资源 |
+| `all` | `gui`、`cli`、`panel`、`source`、`exe` |
 
-源码包保留原始预览，便于核验与重新压缩；运行包只携带嵌入 EXE，不重复携带开发资料或原图。每项产物都有 SHA-256；ZIP 内另有逐文件清单。
+每个产物附 SHA-256，ZIP 内含文件校验清单。离线 ZIP 使用 `--variant offline --resource-cache 路径`，中文安装 EXE 使用 `scripts/build-installer.py`。 [离线构建说明](OFFLINE-INSTALLER.md)
 
-离线包需要额外提供已校验的字体资源缓存，不包含在默认 `--variant all` 中。离线 ZIP 使用 `python scripts/package.py --variant offline --resource-cache 路径` 生成；安装 EXE 的 NSIS 构建方法见 [离线安装说明](OFFLINE-INSTALLER.md)。
-
-## 验证
+## 检查入口
 
 ```powershell
 python tests/Test-PickerAssets.py
 python tests/Test-PickerCatalog.py
 python tests/Test-Packages.py
+powershell -NoProfile -Sta -ExecutionPolicy Bypass -File tests/Test-UiLayout.ps1
 powershell -NoProfile -Sta -ExecutionPolicy Bypass -File tests/Test-PickerUi.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/Test-PickerLifecycle.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/Test-PickerProtocol.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File tests/Test-PanelFrontend.ps1
 ```
 
-目录测试不修改系统字体。生命周期测试使用隔离的用户目录、注册表和进程信号；跨应用输入、实体快捷键、跨显示器 DPI 与真实登录流程的验证范围见 `PANEL-VALIDATION.md`。
+WPF 测试运行实际窗口逻辑，生命周期脚本使用隔离的用户目录与注册表路径。验收与历史结果见 [面板验收](PANEL-ACCEPTANCE.md) 和 [历史验证记录](PANEL-VALIDATION.md)。

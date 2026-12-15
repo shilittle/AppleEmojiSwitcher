@@ -8,6 +8,12 @@ param()
 $ErrorActionPreference = 'Stop'
 $modulePath = Join-Path $PSScriptRoot '..\lib\SystemTransaction.psm1'
 $transactionModule = Import-Module $modulePath -Force -PassThru
+$native = & $transactionModule { Get-AesNative }
+$finalizerPath = Join-Path $PSScriptRoot '..\lib\Finalize-Transaction.ps1'
+$parseErrors = $null; $tokens = $null
+$finalizerAst = [System.Management.Automation.Language.Parser]::ParseFile($finalizerPath, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+$finalizerFunctions = $finalizerAst.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] }
 
 function Assert-True {
     param([bool]$Condition, [string]$Message)
@@ -24,13 +30,27 @@ function Get-TestHash {
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
-# Read-only scheduler regression under the same strict preference as the CLI.
-# A GUID task name is queried only; no task is created, changed or deleted.
-$absentFinalizer = & $transactionModule {
+# Recreate the scheduler's missing-task HRESULT without contacting the service.
+$absentFinalizer, $absentDeletion = & $transactionModule {
     $ErrorActionPreference = 'Stop'
-    Test-AesFinalizerRegistered ('\AppleEmojiSwitcher-Finalize-' + [guid]::NewGuid().ToString('N'))
+    function New-Object {
+        param([string]$ComObject)
+        if ($ComObject -ne 'Schedule.Service') { throw "Unexpected COM object '$ComObject'." }
+        $folder = [pscustomobject]@{}
+        foreach ($method in @('GetTask', 'DeleteTask')) {
+            $folder | Add-Member ScriptMethod $method { throw [Runtime.InteropServices.COMException]::new('Task file not found.', -2147024894) }
+        }
+        $service = [pscustomobject]@{ Folder = $folder }
+        $service | Add-Member ScriptMethod Connect { }
+        $service | Add-Member ScriptMethod GetFolder { return $this.Folder }
+        return $service
+    }
+    $name = '\AppleEmojiSwitcher-Finalize-' + [guid]::NewGuid().ToString('N')
+    Test-AesFinalizerRegistered $name
+    Invoke-AesFinalizerTask $name -Remove
 }
 Assert-Equal $absentFinalizer $false 'An already removed finalizer must not make strict CLI verification fail'
+Assert-Equal $absentDeletion $false 'Deleting an already removed finalizer is idempotent'
 $wrappedRegistryPath = Join-Path $env:WINDIR 'Fonts\seguiemj.ttf'
 $convertedRegistryPath = & $transactionModule { param($value) ConvertTo-AesHashtable $value } $wrappedRegistryPath
 Assert-True ($convertedRegistryPath -is [string]) 'PSObject-wrapped registry path remains a string during transaction JSON conversion'
@@ -46,19 +66,33 @@ function New-IsolatedCase {
     [System.IO.File]::WriteAllBytes($target, [System.Text.Encoding]::UTF8.GetBytes('verified test Windows emoji original'))
     [System.IO.File]::WriteAllBytes($source, [System.Text.Encoding]::UTF8.GetBytes('coverage-approved replacement emoji font'))
     $originalHash = Get-TestHash $target
-    $state = @{ Pending = @('C:\\unrelated-old.tmp', 'C:\\unrelated-new.tmp', 'C:\\delete-me.tmp', ''); QueueCount = 0; Security = @{}; TempGrantCount = 0 }
+    $state = @{
+        Pending = @('C:\\unrelated-old.tmp', 'C:\\unrelated-new.tmp', 'C:\\delete-me.tmp', ''); QueueCount = 0
+        Security = @{}; TempGrantCount = 0; FailAclWrites = 0; FailTaskDeletes = 0; FinalizerTask = $null; Anchor = $null; Stage = $null
+        SecurityWrites = New-Object 'System.Collections.Generic.List[string]'
+    }
     $state.Security[$target] = 'O:BADG:BAD:(A;;FA;;;BA)'
     $coverage = Join-Path $root 'coverage.json'
     @{ schemaVersion = 1; status = 'passed'; sourceAppleSha256 = '18e48f1785564fbf511241e0963b265057bfe742036d8543406c6ce07e48ec0b'; sourceWindowsSha256 = $originalHash; outputSha256 = (Get-TestHash $source); checks = @{ nativeSequenceRegression = 'passed'; sequenceRegression = 'passed'; fontStructure = 'passed'; textPresentation = 'passed'; indexedMetrics = 'passed'; nativeRenderSmoke = 'passed' } } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $coverage -Encoding utf8
     $backend = @{
         Root = (Join-Path $root 'transaction-root'); TargetPath = $target; WindowsVersion = '10.0'; Build = 22631; Architecture = 'x64'; IsElevated = $true; ExpectedWindowsHash = $originalHash
+        MutexName = 'Local\' + (Split-Path -Leaf $root)
         ProtectDirectory = { param($path) }
-        ProtectFile = { param($path) }
+        ProtectFile = { param($path) if ($path -match '[\\/]stage[\\/]') { $state.Security[$path] = 'O:BAG:SYD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120089;;;BU)' } }
         AssertTrustedPath = { param($path) }
         GetSecurity = { param($path) if ($state.Security.ContainsKey($path)) { return $state.Security[$path] }; return 'O:BADG:BAD:(A;;FA;;;BA)' }
-        SetSecurity = { param($path, $sddl) $state.Security[$path] = $sddl }
+        SetSecurity = {
+            param($path, $sddl)
+            if ($state.FailAclWrites -gt 0) { $state.FailAclWrites--; throw 'injected ACL restoration failure' }
+            $state.SecurityWrites.Add($path)
+            $state.Security[$path] = $sddl
+            if ($state.Anchor -and [IO.File]::Exists($state.Anchor) -and [IO.File]::Exists($target) -and $native::IsSameFile($state.Anchor, $target)) {
+                if ($path -eq $target) { $state.Security[$state.Anchor] = $sddl }
+                elseif ($path -eq $state.Anchor) { $state.Security[$target] = $sddl }
+            }
+        }
         GrantTemporaryAccess = { param($path) $state.TempGrantCount++; return $state.Security[$path] }
-        GrantSystemDeleteUntilReboot = { param($path) $original = $state.Security[$path]; $state.Security[$path] = 'O:BADG:BAD:(A;;SD;;;SY)'; return $original }
+        GrantSystemDeleteUntilReboot = { param($path) $original = $state.Security[$path]; $state.Security[$path] = 'O:BADG:BAD:(A;;SD;;;SY)'; $state.Security[$state.Anchor] = $state.Security[$path]; return $original }
         GetFontRegistry = { return @{ Path = 'HKLM:\\test-fonts'; Name = 'Segoe UI Emoji (TrueType)'; Exists = $true; Value = 'seguiemj.ttf'; Kind = 'String' } }
         GetMicrosoftFontSignature = { param($environment) return @{ Accepted = $true; Status = 'Valid'; SignatureType = 'Catalog'; Subject = 'CN=Microsoft Windows, O=Microsoft Corporation' } }
         GetMicrosoftSourceIdentity = { param($environment) return @{ Accepted = $true; Hash = $originalHash; Sddl = 'O:BADG:BAD:(A;;FA;;;BA)'; Registry = @{ Path = 'HKLM:\\test-fonts'; Name = 'Segoe UI Emoji (TrueType)'; Exists = $true; Value = 'seguiemj.ttf'; Kind = 'String' }; Build = $environment.Build; WindowsVersion = $environment.WindowsVersion } }
@@ -67,6 +101,7 @@ function New-IsolatedCase {
         QueueMove = {
             param($sourcePath, $destinationPath)
             $state.QueueCount++
+            $state.Stage = $sourcePath
             if ($FailQueue) { throw 'injected queue verification failure' }
             if ($NativeMovePrefix) {
                 # Actual delayed replacement entries on this Windows build
@@ -76,9 +111,15 @@ function New-IsolatedCase {
                 $state.Pending = @($state.Pending) + @($sourcePath, $destinationPath)
             }
         }
-        CreateRestoreAnchor = { param($anchorPath, $targetPath) Copy-Item -LiteralPath $targetPath -Destination $anchorPath -ErrorAction Stop }
+        CreateRestoreAnchor = { param($anchorPath, $targetPath) $native::CreateRestoreAnchor($anchorPath, $targetPath); $state.Anchor = $anchorPath; $state.Security[$anchorPath] = $state.Security[$targetPath] }
         RegisterFinalizer = { param($paths, $journal) $state.FinalizerTask = "\AppleEmojiSwitcher-Finalize-$($journal.operationId)"; return @{ TaskName = $state.FinalizerTask; ScriptPath = (Join-Path $paths.FinalizerDirectory 'test-finalizer.ps1'); ScriptHash = ('b' * 64); NativePath = (Join-Path $paths.FinalizerDirectory 'test-native.cs'); NativeHash = ('c' * 64) } }
-        RemoveFinalizer = { param($taskName) if ($state.FinalizerTask -eq $taskName) { $state.FinalizerTask = $null } }
+        RemoveFinalizer = {
+            param($taskName)
+            if ($state.FinalizerTask -ne $taskName) { return }
+            if ([IO.File]::Exists($state.Anchor) -or [IO.File]::Exists($state.Stage)) { throw 'injected task observed unfinished file cleanup' }
+            if ($state.FailTaskDeletes -gt 0) { $state.FailTaskDeletes--; throw 'injected task deletion failure' }
+            $state.FinalizerTask = $null
+        }
         IsFinalizerRegistered = { param($taskName) return ($state.FinalizerTask -eq $taskName) }
         CopyFile = {
             param($sourcePath, $destinationPath)
@@ -118,6 +159,28 @@ function Set-TestPinnedIdentity {
 
 function Reset-TestPinnedIdentity {
     & $transactionModule { $script:AesExpectedAppleSourceHash = '18e48f1785564fbf511241e0963b265057bfe742036d8543406c6ce07e48ec0b'; $script:AesExpectedAppleSourceSize = [int64]256391076 }
+}
+
+function Invoke-IsolatedBootMove {
+    param([hashtable]$Case, $Journal)
+    $Case.State.Pending = @($Case.State.Pending[0..3])
+    [IO.File]::Delete($Case.Target)
+    [IO.File]::Move($Journal.stagePath, $Case.Target)
+    $Case.State.Security[$Case.Target] = $Case.State.Security[$Journal.stagePath]
+}
+
+function Invoke-IsolatedFinalizer {
+    param([hashtable]$Case, $Journal)
+    foreach ($definition in $finalizerFunctions) { . ([scriptblock]::Create($definition.Extent.Text)) }
+    function Get-FinalizerPendingEntries { return $Case.State.Pending }
+    function Restore-FinalizerSecurity([string]$Path, [string]$Sddl) { & $Case.Backend.SetSecurity $Path $Sddl }
+    function Write-FinalizerJson([string]$Path, $Value) {
+        & $transactionModule { param($path, $value, $root) Write-AesJson $path $value $root } $Path $Value $Case.Backend.Root
+    }
+    function Remove-FinalizerTask([string]$Name) { & $Case.Backend.RemoveFinalizer $Name }
+
+    $prior = Get-Content -Raw -LiteralPath (Join-Path $Case.Backend.Root 'state.json') | ConvertFrom-Json
+    Complete-FinalizerTransaction $Case.Backend.Root $Journal $prior
 }
 
 function Remove-IsolatedCase {
@@ -175,19 +238,56 @@ try {
     $again = Install-AesFont -FontPath $case.Source -ReportPath $case.Coverage
     Assert-Equal $again.Status 'PendingInstall' 'duplicate install remains pending'
     Assert-Equal $case.State.QueueCount 1 'duplicate install does not requeue'
+    $oppositeRestore = Restore-AesFont
+    Assert-Equal $oppositeRestore.Status 'Failed' 'restore rejects a queued install'
+    Assert-Equal $oppositeRestore.DiagnosticCode 'OppositePendingOperation' 'restore identifies the conflicting transaction'
+    Assert-Equal $oppositeRestore.Operation 'Install' 'restore reports the operation that is actually queued'
+    Assert-Equal $case.State.QueueCount 1 'opposite restore does not requeue'
 
-    # After Session Manager consumes our unique pair, confirmation must hash the
-    # boot result and report installed (with render verification still pending).
-    $confirmCase = New-IsolatedCase; $cases.Add($confirmCase); Use-IsolatedCase $confirmCase
+    # Completion requires both actual inode restoration and startup task cleanup.
+    $confirmCase = New-IsolatedCase -NativeMovePrefix; $cases.Add($confirmCase); Use-IsolatedCase $confirmCase
     $confirmInstall = Install-AesFont -FontPath $confirmCase.Source -ReportPath $confirmCase.Coverage
     Assert-Equal $confirmInstall.Status 'PendingInstall' 'confirmation case queues install'
     $confirmJournal = Get-Content -Raw -LiteralPath (Join-Path $confirmCase.Backend.Root 'journal.json') | ConvertFrom-Json
-    $confirmCase.State.Pending = @($confirmCase.State.Pending[0..3])
-    Copy-Item -LiteralPath $confirmCase.Source -Destination $confirmCase.Target -Force
-    Remove-Item -LiteralPath $confirmJournal.stagePath -Force
+    Assert-True ($native::IsSameFile($confirmCase.Target, $confirmJournal.anchorPath)) 'restore anchor shares the original NTFS inode'
+    Assert-True ($confirmCase.State.Security[$confirmJournal.stagePath] -match 'FA;;;SY') 'stage retains its protected system-readable descriptor'
+    Invoke-IsolatedFinalizer $confirmCase $confirmJournal
+    Assert-Equal $confirmCase.State.SecurityWrites.Count 0 'startup finalizer waits while its boot pair is queued'
+    Invoke-IsolatedBootMove $confirmCase $confirmJournal
+    Assert-True (-not $native::IsSameFile($confirmCase.Target, $confirmJournal.anchorPath)) 'boot move replaces the target inode'
+    Assert-Equal (Get-AesSystemState).Status 'Finalizing' 'boot replacement bytes wait for ACL rollback'
+    Assert-Equal (Confirm-AesState).Status 'Finalizing' 'confirmation waits for ACL rollback'
+    Assert-Equal (Undo-AesPendingOperation).Status 'Finalizing' 'cancel is unavailable after the move'
+    Assert-Equal (Restore-AesFont).Status 'Finalizing' 'restore waits for finalization'
+    Assert-Equal (Install-AesFont -FontPath $confirmCase.Source -ReportPath $confirmCase.Coverage).Status 'Finalizing' 'install waits for finalization'
+
+    $confirmCase.State.FailAclWrites = 1
+    $finalizerFailure = ''
+    try { Invoke-IsolatedFinalizer $confirmCase $confirmJournal } catch { $finalizerFailure = $_.Exception.Message }
+    Assert-True ($finalizerFailure -match 'injected ACL restoration failure') 'finalizer surfaces old inode ACL failure'
+    Assert-True (Test-Path -LiteralPath $confirmJournal.anchorPath) 'finalizer retains the anchor after ACL failure'
+    Assert-Equal (Get-AesSystemState).Status 'Finalizing' 'failed ACL restoration leaves finalization pending'
+
+    $confirmCase.State.FailTaskDeletes = 1
+    $finalizerFailure = ''
+    try { Invoke-IsolatedFinalizer $confirmCase $confirmJournal } catch { $finalizerFailure = $_.Exception.Message }
+    Assert-True ($finalizerFailure -match 'injected task deletion failure') 'finalizer reaches task deletion after restoring both ACLs'
+    Assert-True (-not (Test-Path -LiteralPath $confirmJournal.anchorPath)) 'anchor cleanup precedes task deletion'
+    Assert-Equal $confirmCase.State.Security[$confirmJournal.anchorPath] $confirmJournal.transactionSddl 'old inode receives its captured ACL'
+    Assert-Equal $confirmCase.State.Security[$confirmCase.Target] $confirmJournal.outputSddl 'replacement receives its output ACL'
+    Assert-Equal (Confirm-AesState).Status 'Finalizing' 'durable finalized state still waits for registered task cleanup'
+    Assert-True (-not (Verify-AesInstallation).VerificationPassed) 'verification waits for cleanup'
+    $finalizerAclWrites = $confirmCase.State.SecurityWrites.Count
+    Invoke-IsolatedFinalizer $confirmCase $confirmJournal
+    Invoke-IsolatedFinalizer $confirmCase $confirmJournal
+    Assert-Equal $confirmCase.State.SecurityWrites.Count $finalizerAclWrites 'task cleanup retries without reopening the removed anchor'
     $confirmed = Confirm-AesState
-    Assert-Equal $confirmed.Status 'Installed' 'post-restart confirmation hashes installed output'
+    Assert-Equal $confirmed.Status 'Installed' 'confirmation accepts installed output after cleanup'
     Assert-True $confirmed.RenderVerificationPending 'installed output still requests render verification'
+    $confirmCase.State.Security[$confirmCase.Target] = 'O:BAG:SYD:(A;;FA;;;WD)'
+    Assert-Equal (Get-AesSystemState).Status 'VerificationFailed' 'completed install with ACL drift has an explicit failure state'
+    Assert-Equal (Confirm-AesState).DiagnosticCode 'FontSecurityMismatch' 'confirmation diagnoses the recorded ACL mismatch'
+    Assert-True (-not (Verify-AesInstallation).VerificationPassed) 'completed bytes fail verification when owner, group or DACL drift'
 
     # Restore keeps the installed output hash separate from its pending original
     # hash.  Cancelling that restore therefore returns to Installed, not drift.
@@ -195,21 +295,38 @@ try {
     $restoreInstall = Install-AesFont -FontPath $restoreCase.Source -ReportPath $restoreCase.Coverage
     Assert-Equal $restoreInstall.Status 'PendingInstall' 'restore case queues install'
     $installJournal = Get-Content -Raw -LiteralPath (Join-Path $restoreCase.Backend.Root 'journal.json') | ConvertFrom-Json
-    $restoreCase.State.Pending = @($restoreCase.State.Pending[0..3])
-    Copy-Item -LiteralPath $restoreCase.Source -Destination $restoreCase.Target -Force
-    Remove-Item -LiteralPath $installJournal.stagePath -Force
-    Remove-Item -LiteralPath $installJournal.anchorPath -Force
-    $restoreCase.State.Security[$restoreCase.Target] = 'O:BADG:BAD:(A;;FA;;;BA)'
-    @{ schemaVersion = 1; status = 'Installed'; installedOutputHash = (Get-TestHash $restoreCase.Source); pendingOutputHash = $null; pendingOperation = $null } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $restoreCase.Backend.Root 'state.json') -Encoding utf8
+    Invoke-IsolatedBootMove $restoreCase $installJournal
+    Invoke-IsolatedFinalizer $restoreCase $installJournal
     $restorePending = Restore-AesFont
     Assert-Equal $restorePending.Status 'PendingRestore' ("restore queues verified backup: " + $restorePending.Reason)
     $restoreState = Get-Content -Raw -LiteralPath (Join-Path $restoreCase.Backend.Root 'state.json') | ConvertFrom-Json
     Assert-Equal $restoreState.installedOutputHash (Get-TestHash $restoreCase.Source) 'restore preserves installed output hash'
     Assert-Equal $restoreState.pendingOutputHash $restoreCase.OriginalHash 'restore records only original as pending output'
+    Assert-Equal (Restore-AesFont).Status 'PendingRestore' 'duplicate restore reports its exact queued operation'
+    $oppositeInstall = Install-AesFont -FontPath $restoreCase.Source -ReportPath $restoreCase.Coverage
+    Assert-Equal $oppositeInstall.Status 'Failed' 'install rejects a queued restore'
+    Assert-Equal $oppositeInstall.Operation 'Restore' 'install reports the operation that is actually queued'
+    $restoreCase.State.FailAclWrites = 1
+    $failedUndoRestore = Undo-AesPendingOperation
+    Assert-Equal $failedUndoRestore.Status 'Failed' 'ACL failure during cancellation is reported'
+    Assert-True ($failedUndoRestore.Reason -match 'injected ACL restoration failure') 'cancellation reports its ACL failure'
+    Assert-Equal $restoreCase.State.Pending.Count 4 'failed cancellation retains every unrelated reboot entry'
+    Assert-Equal (Get-AesSystemState).Status 'Cancelling' 'cancel intent survives removal of the exact pair'
+    Assert-Equal (Install-AesFont -FontPath $restoreCase.Source -ReportPath $restoreCase.Coverage).Status 'Cancelling' 'install waits for cancellation cleanup'
+    Assert-Equal (Restore-AesFont).Status 'Cancelling' 'restore waits for cancellation cleanup'
+    $restoreCase.State.FailTaskDeletes = 1
+    $failedUndoRestore = Undo-AesPendingOperation
+    Assert-True ($failedUndoRestore.Reason -match 'injected task deletion failure') 'cancellation reaches task cleanup after restoring the ACL'
+    Assert-True (-not (Test-Path -LiteralPath $restoreCase.State.Anchor)) 'cancelled restore removes its anchor before the task'
+    Assert-Equal (Get-AesSystemState).Status 'Cancelling' 'cancel retry still available once only the task remains'
+    $cancelAclWrites = $restoreCase.State.SecurityWrites.Count
     $undoRestore = Undo-AesPendingOperation
-    Assert-Equal $undoRestore.Status 'Cancelled' ("restore cancellation succeeds: " + $undoRestore.Reason)
+    Assert-Equal $undoRestore.Status 'Cancelled' ("cancel retry succeeds after task deletion failure: " + $undoRestore.Reason)
+    Assert-Equal $restoreCase.State.SecurityWrites.Count $cancelAclWrites 'cancel retry accepts the durable ACL checkpoint'
     $afterUndoRestore = Get-AesSystemState
     Assert-Equal $afterUndoRestore.Status 'Installed' 'cancelled restore retains installed state'
+    Assert-Equal $afterUndoRestore.RecordedOutputHash (Get-TestHash $restoreCase.Source) 'cancelled restore retains installed output hash'
+    Assert-Equal (Undo-AesPendingOperation).Status 'NoPendingOperation' 'completed cancellation is a no-op on repeat'
 
     Use-IsolatedCase $case
 
@@ -379,8 +496,26 @@ try {
     [System.IO.File]::WriteAllText((Join-Path $journalCorruptCase.Backend.Root 'journal.json'), '{not json')
     $journalCorrupt = Install-AesFont -FontPath $journalCorruptCase.Source -ReportPath $journalCorruptCase.Coverage -AllowNoOriginalBackup
     Assert-Equal $journalCorrupt.Status 'Failed' 'corrupt journal blocks a new replacement'
+    Assert-Equal (Restore-AesFont).Status 'Failed' 'restore checks a corrupt journal before treating native bytes as a no-op'
     Assert-Equal $journalCorruptCase.State.QueueCount 0 'corrupt journal does not queue replacement'
     Assert-Equal (Get-Content -Raw -LiteralPath (Join-Path $journalCorruptCase.Backend.Root 'journal.json')) '{not json' 'corrupt journal is preserved for recovery'
+
+    $nativeCase = New-IsolatedCase; $cases.Add($nativeCase); Use-IsolatedCase $nativeCase
+    Assert-Equal (Restore-AesFont).Status 'Original' 'restore is a no-op for verified native bytes without a backup'
+    Assert-True (-not (Test-Path -LiteralPath $nativeCase.Backend.Root)) 'native restore no-op creates no transaction files'
+    Assert-Equal $nativeCase.State.QueueCount 0 'native restore no-op does not queue a move'
+
+    $interruptedCase = New-IsolatedCase; $cases.Add($interruptedCase); Use-IsolatedCase $interruptedCase
+    [void](Install-AesFont -FontPath $interruptedCase.Source -ReportPath $interruptedCase.Coverage)
+    $interruptedPath = Join-Path $interruptedCase.Backend.Root 'journal.json'
+    $interruptedJournal = Get-Content -Raw -LiteralPath $interruptedPath | ConvertFrom-Json
+    Invoke-IsolatedBootMove $interruptedCase $interruptedJournal
+    [IO.File]::Delete($interruptedJournal.anchorPath)
+    $interruptedCase.State.FinalizerTask = $null
+    Assert-Equal (Confirm-AesState).Status 'InterruptedTransaction' 'bytes alone cannot certify a missing cleanup checkpoint'
+    Assert-Equal (Install-AesFont -FontPath $interruptedCase.Source -ReportPath $interruptedCase.Coverage).Status 'Failed' 'incomplete journal blocks fresh install'
+    Assert-Equal (Restore-AesFont).Status 'Failed' 'incomplete journal blocks fresh restore'
+    Assert-Equal $interruptedCase.State.QueueCount 1 'incomplete transaction is preserved for recovery'
 
     # Finalizers intentionally retain journal.json as audit evidence.  A
     # matching finalized state with no pair/anchor/task is completed evidence,
@@ -391,9 +526,10 @@ try {
     Copy-Item -LiteralPath $completedJournalCase.Target -Destination (Join-Path $completedBackup 'seguiemj.ttf')
     @{ schemaVersion = 1; originalHash = $completedJournalCase.OriginalHash; originalSddl = 'O:BADG:BAD:(A;;FA;;;BA)'; originalOwnerAndAclSddl = 'O:BADG:BAD:(A;;FA;;;BA)'; fontRegistry = @{ Exists = $true }; targetPath = $completedJournalCase.Target; build = 22631 } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $completedBackup 'original.json') -Encoding utf8
     $completedOperation = 'c' * 32
-    @{ schemaVersion = 1; status = 'Original'; installationMode = 'Original'; operationId = $completedOperation; finalizedUtc = [DateTime]::UtcNow.ToString('o'); backupStatus = 'TrustedOriginalBackup'; transactionSddl = 'O:BADG:BAD:(A;;FA;;;BA)'; outputSddl = 'O:BADG:BAD:(A;;FA;;;BA)' } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $completedJournalCase.Backend.Root 'state.json') -Encoding utf8
-    @{ schemaVersion = 1; operationId = $completedOperation; operation = 'Restore'; targetPath = $completedJournalCase.Target; stagePath = (Join-Path $completedJournalCase.Backend.Root ('stage\seguiemj.' + $completedOperation + '.ttf')); pendingOutputHash = $completedJournalCase.OriginalHash; finalizerTaskName = $null; anchorPath = (Join-Path $completedJournalCase.Backend.Root ('anchor\old-inode.' + $completedOperation + '.ttf')) } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $completedJournalCase.Backend.Root 'journal.json') -Encoding utf8
+    @{ schemaVersion = 1; status = 'Original'; operationId = $completedOperation; finalizedUtc = [DateTime]::UtcNow.ToString('o') } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $completedJournalCase.Backend.Root 'state.json') -Encoding utf8
+    @{ schemaVersion = 1; operationId = $completedOperation; operation = 'Restore'; targetPath = $completedJournalCase.Target; stagePath = (Join-Path $completedJournalCase.Backend.Root ('stage\seguiemj.' + $completedOperation + '.ttf')); pendingOutputHash = $completedJournalCase.OriginalHash; finalizerTaskName = "\AppleEmojiSwitcher-Finalize-$completedOperation"; anchorPath = (Join-Path $completedJournalCase.Backend.Root ('anchor\old-inode-' + $completedOperation + '.ttf')) } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $completedJournalCase.Backend.Root 'journal.json') -Encoding utf8
     Assert-Equal (Get-AesSystemState).Status 'OriginalWithBackup' 'completed restore journal does not block native state recognition'
+    Assert-True (Verify-AesInstallation).VerificationPassed 'v1 finalized state recovers its original ACL from the verified backup'
     $completedReinstall = Install-AesFont -FontPath $completedJournalCase.Source -ReportPath $completedJournalCase.Coverage
     Assert-Equal $completedReinstall.Status 'PendingInstall' 'completed restore journal permits a new install'
 
@@ -403,7 +539,7 @@ try {
     @{ schemaVersion = 1; originalHash = $completedDriftCase.OriginalHash; originalSddl = 'O:BADG:BAD:(A;;FA;;;BA)'; originalOwnerAndAclSddl = 'O:BADG:BAD:(A;;FA;;;BA)'; fontRegistry = @{ Exists = $true }; targetPath = $completedDriftCase.Target; build = 22631 } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $completedDriftBackup 'original.json') -Encoding utf8
     $completedDriftOperation = 'd' * 32
     @{ schemaVersion = 1; status = 'Installed'; installationMode = 'Pinned'; installedOutputHash = (Get-TestHash $completedDriftCase.Source); operationId = $completedDriftOperation; finalizedUtc = [DateTime]::UtcNow.ToString('o'); backupStatus = 'TrustedOriginalBackup'; transactionSddl = 'O:BADG:BAD:(A;;FA;;;BA)'; outputSddl = 'O:BADG:BAD:(A;;FA;;;BA)' } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $completedDriftCase.Backend.Root 'state.json') -Encoding utf8
-    @{ schemaVersion = 1; operationId = $completedDriftOperation; operation = 'Install'; targetPath = $completedDriftCase.Target; stagePath = (Join-Path $completedDriftCase.Backend.Root ('stage\seguiemj.' + $completedDriftOperation + '.ttf')); pendingOutputHash = (Get-TestHash $completedDriftCase.Source); finalizerTaskName = $null; anchorPath = (Join-Path $completedDriftCase.Backend.Root ('anchor\old-inode.' + $completedDriftOperation + '.ttf')) } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $completedDriftCase.Backend.Root 'journal.json') -Encoding utf8
+    @{ schemaVersion = 1; operationId = $completedDriftOperation; operation = 'Install'; targetPath = $completedDriftCase.Target; stagePath = (Join-Path $completedDriftCase.Backend.Root ('stage\seguiemj.' + $completedDriftOperation + '.ttf')); pendingOutputHash = (Get-TestHash $completedDriftCase.Source); finalizerTaskName = $null; anchorPath = (Join-Path $completedDriftCase.Backend.Root ('anchor\old-inode-' + $completedDriftOperation + '.ttf')) } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $completedDriftCase.Backend.Root 'journal.json') -Encoding utf8
     [System.IO.File]::WriteAllBytes($completedDriftCase.Target, [System.Text.Encoding]::UTF8.GetBytes('external post-finalizer drift'))
     $completedDrift = Get-AesSystemState
     Assert-Equal $completedDrift.Status 'ExternalDrift' 'completed install journal does not hide later external drift'
@@ -441,6 +577,11 @@ try {
         $pinnedWithoutBackupOptIn = Install-AesFont -FontPath $pinnedWithoutBackupCase.Source -PinnedApple -AllowNoOriginalBackup
         Assert-Equal $pinnedWithoutBackupOptIn.Status 'PendingInstall' 'known pinned Apple bytes can be replaced after explicit consent'
         Assert-Equal $pinnedWithoutBackupCase.State.QueueCount 1 'known pinned Apple bytes queue exactly once after consent'
+        $unchangedInodeJournal = Get-Content -Raw -LiteralPath (Join-Path $pinnedWithoutBackupCase.Backend.Root 'journal.json') | ConvertFrom-Json
+        $pinnedWithoutBackupCase.State.Pending = @($pinnedWithoutBackupCase.State.Pending[0..3])
+        Invoke-IsolatedFinalizer $pinnedWithoutBackupCase $unchangedInodeJournal
+        $unappliedState = Get-Content -Raw -LiteralPath (Join-Path $pinnedWithoutBackupCase.Backend.Root 'state.json') | ConvertFrom-Json
+        Assert-Equal $unappliedState.status 'NotApplied' 'matching bytes on the old inode do not count as an applied boot move'
     } finally { Reset-TestPinnedIdentity }
 
     # A corrupt backup is preserved, never overwritten, and only permits a
@@ -540,6 +681,14 @@ try {
     Assert-True ($null -eq $case.State.FinalizerTask) 'queue failure removes the registered finalizer'
     Assert-True (-not (Get-ChildItem -LiteralPath (Join-Path $case.Backend.Root 'anchor') -File -ErrorAction SilentlyContinue)) 'queue failure removes its restore anchor'
 
+    $rollbackCase = New-IsolatedCase -FailQueue; $cases.Add($rollbackCase); Use-IsolatedCase $rollbackCase
+    $rollbackCase.State.FailTaskDeletes = 1
+    $failedRollback = Install-AesFont -FontPath $rollbackCase.Source -ReportPath $rollbackCase.Coverage
+    Assert-True ($failedRollback.Reason -match 'injected queue verification failure.*injected task deletion failure') 'rollback surfaces both the original failure and the interrupted cleanup'
+    Assert-Equal (Get-AesSystemState).Status 'Cancelling' 'failed queue rollback retains its cancellation checkpoint'
+    Assert-Equal (Undo-AesPendingOperation).Status 'Cancelled' 'rollback resumes with the same cancellation path'
+    Assert-True (Get-AesSystemState).BackupValid 'resume retains the verified original backup'
+
     # A Windows update after an older verified backup remains external drift.
     # A current TrustedInstaller owner and valid native registry mapping do not
     # authorize replacing the newer Windows bytes or silently rebasing backup.
@@ -572,24 +721,16 @@ try {
         Assert-Equal $driftJournal.outputSddl 'O:TIG:SYD:PAI(A;;FA;;;SY)' 'external drift install keeps the current ACL on its replacement output'
         Assert-Equal (Get-TestHash (Join-Path $case.Backend.Root 'backup\seguiemj.ttf')) $case.OriginalHash 'external drift never overwrites the trusted original backup'
 
-        # Model the completed boot move, then prove restore stages the native
-        # backup with its own ACL while a cancelled restore returns the live
-        # pre-restore ACL.  This distinguishes old-inode rollback from the
-        # descriptor intended for restored Windows-native output.
-        $case.State.Pending = @($case.State.Pending[0..3])
-        Copy-Item -LiteralPath $case.Source -Destination $case.Target -Force
-        $case.State.Security[$case.Target] = $driftJournal.outputSddl
-        Remove-Item -LiteralPath $driftJournal.stagePath -Force
-        Remove-Item -LiteralPath $driftJournal.anchorPath -Force
-        $case.State.FinalizerTask = $null
-        Remove-Item -LiteralPath (Join-Path $case.Backend.Root 'journal.json') -Force
-        @{ schemaVersion = 1; status = 'Installed'; installedOutputHash = (Get-TestHash $case.Source); installationMode = 'Pinned'; backupStatus = 'TrustedOriginalBackup'; transactionSddl = $driftJournal.transactionSddl; outputSddl = $driftJournal.outputSddl } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $case.Backend.Root 'state.json') -Encoding utf8
+        $driftSecurity = $case.State
+        $case.Backend.GetSecurity = { param($path) return $driftSecurity.Security[$path] }.GetNewClosure()
+        Invoke-IsolatedBootMove $case $driftJournal
+        Invoke-IsolatedFinalizer $case $driftJournal
         $restoreAfterDrift = Restore-AesFont
         Assert-Equal $restoreAfterDrift.Status 'PendingRestore' 'valid backup restores after an external-drift install'
         $restoreDriftJournal = Get-Content -Raw -LiteralPath (Join-Path $case.Backend.Root 'journal.json') | ConvertFrom-Json
         Assert-Equal $restoreDriftJournal.transactionSddl 'O:TIG:SYD:PAI(A;;FA;;;SY)' 'restore preserves the current Apple target ACL for cancellation'
         Assert-Equal $restoreDriftJournal.outputSddl 'O:BADG:BAD:(A;;FA;;;BA)' 'restore stages the original backup ACL for final native output'
-        Assert-Equal $case.State.Security[$restoreDriftJournal.stagePath] 'O:BADG:BAD:(A;;FA;;;BA)' 'restore stage inherits the original backup ACL'
+        Assert-Equal $case.State.Security[$restoreDriftJournal.stagePath] 'O:BAG:SYD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120089;;;BU)' 'restore stage remains protected and readable by SYSTEM until finalization'
         $restoreDriftCancel = Undo-AesPendingOperation
         Assert-Equal $restoreDriftCancel.Status 'Cancelled' 'external-drift restore cancellation succeeds'
         Assert-Equal $case.State.Security[$case.Target] 'O:TIG:SYD:PAI(A;;FA;;;SY)' 'cancelled restore returns the current Apple target ACL'
@@ -599,16 +740,11 @@ try {
         $restoreApplied = Restore-AesFont
         Assert-Equal $restoreApplied.Status 'PendingRestore' 'restore can be requeued after cancellation'
         $restoreAppliedJournal = Get-Content -Raw -LiteralPath (Join-Path $case.Backend.Root 'journal.json') | ConvertFrom-Json
-        $case.State.Pending = @($case.State.Pending[0..3])
-        Copy-Item -LiteralPath (Join-Path $case.Backend.Root 'backup\seguiemj.ttf') -Destination $case.Target -Force
-        $case.State.Security[$case.Target] = $restoreAppliedJournal.outputSddl
-        Remove-Item -LiteralPath $restoreAppliedJournal.stagePath -Force
-        Remove-Item -LiteralPath $restoreAppliedJournal.anchorPath -Force
-        $case.State.FinalizerTask = $null
-        $driftSecurity = $case.State
-        $case.Backend.GetSecurity = { param($path) if ($driftSecurity.Security.ContainsKey($path)) { return $driftSecurity.Security[$path] }; return 'O:BADG:BAD:(A;;FA;;;BA)' }.GetNewClosure()
-        Remove-Item -LiteralPath (Join-Path $case.Backend.Root 'journal.json') -Force
-        @{ schemaVersion = 1; status = 'Original'; installationMode = 'Original'; backupStatus = 'TrustedOriginalBackup'; transactionSddl = $restoreAppliedJournal.transactionSddl; outputSddl = $restoreAppliedJournal.outputSddl } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $case.Backend.Root 'state.json') -Encoding utf8
+        Invoke-IsolatedBootMove $case $restoreAppliedJournal
+        Assert-Equal (Confirm-AesState).Status 'Finalizing' 'restore waits for the moved native font ACL'
+        Invoke-IsolatedFinalizer $case $restoreAppliedJournal
+        Assert-Equal $case.State.Security[$restoreAppliedJournal.anchorPath] $restoreAppliedJournal.transactionSddl 'finalized restore rolls back the old Apple inode ACL'
+        Assert-Equal $case.State.Security[$case.Target] $restoreAppliedJournal.outputSddl 'finalized restore applies the backup ACL to restored native bytes'
         $restoredDriftVerification = Verify-AesInstallation
         Assert-True $restoredDriftVerification.VerificationPassed ('completed restore returns native bytes and the original backup ACL: ' + $restoredDriftVerification.VerificationReason)
     } finally { Reset-TestPinnedIdentity }
@@ -645,7 +781,7 @@ try {
     Assert-True ($badPermissions.VerificationReason -match 'owner, group, or DACL') 'verification reports permission drift'
     $case.State.Security[$case.Target] = 'O:BADG:BAD:(A;;FA;;;BA)'
     $finalizerId = 'f' * 32; $case.State.FinalizerTask = "\AppleEmojiSwitcher-Finalize-$finalizerId"
-    @{ schemaVersion = 1; operationId = $finalizerId; operation = 'Install'; targetPath = $case.Target; stagePath = (Join-Path $case.Backend.Root 'stage\seguiemj.ffffffffffffffffffffffffffffffff.ttf'); pendingOutputHash = (Get-TestHash $case.Source); installationMode = 'Built'; anchorPath = (Join-Path $case.Backend.Root 'anchor\old-inode.ffffffffffffffffffffffffffffffff.ttf'); finalizerTaskName = $case.State.FinalizerTask } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $case.Backend.Root 'journal.json') -Encoding utf8
+    @{ schemaVersion = 1; operationId = $finalizerId; operation = 'Install'; targetPath = $case.Target; stagePath = (Join-Path $case.Backend.Root 'stage\seguiemj.ffffffffffffffffffffffffffffffff.ttf'); pendingOutputHash = (Get-TestHash $case.Source); installationMode = 'Built'; anchorPath = (Join-Path $case.Backend.Root 'anchor\old-inode-ffffffffffffffffffffffffffffffff.ttf'); finalizerTaskName = $case.State.FinalizerTask } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $case.Backend.Root 'journal.json') -Encoding utf8
     $unfinishedFinalizer = Verify-AesInstallation
     Assert-True (-not $unfinishedFinalizer.VerificationPassed) 'installed bytes are not complete while finalizer remains registered'
     Assert-True ($unfinishedFinalizer.VerificationReason -match 'finalizer') 'verification identifies finalizer rollback state'
@@ -687,14 +823,14 @@ try {
         # Simulate the consumed boot pair and a completed permission rollback,
         # then ensure a GUI/Built request cannot overwrite the installed pinned
         # font until the shared restore/reboot boundary has happened.
-        $pinCase.State.Pending = @($pinCase.State.Pending[0..3])
-        Copy-Item -LiteralPath $pinCase.Source -Destination $pinCase.Target -Force
-        Remove-Item -LiteralPath $pinnedJournal.stagePath -Force
-        Remove-Item -LiteralPath $pinnedJournal.anchorPath -Force
-        $pinCase.State.FinalizerTask = $null
-        $pinCase.State.Security[$pinCase.Target] = 'O:BADG:BAD:(A;;FA;;;BA)'
+        Invoke-IsolatedBootMove $pinCase $pinnedJournal
+        Invoke-IsolatedFinalizer $pinCase $pinnedJournal
+        $pinStatePath = Join-Path $pinCase.Backend.Root 'state.json'
+        $pinState = Get-Content -Raw -LiteralPath $pinStatePath | ConvertFrom-Json
+        $pinState.PSObject.Properties.Remove('installationMode')
+        $pinState | ConvertTo-Json | Set-Content -LiteralPath $pinStatePath -Encoding utf8
         $installedPinned = Get-AesSystemState
-        Assert-Equal $installedPinned.InstallationMode 'Pinned' 'legacy journal inference recognizes the fixed pinned hash'
+        Assert-Equal $installedPinned.InstallationMode 'Pinned' 'legacy state inference recognizes the fixed pinned hash'
         $crossMode = Install-AesFont -FontPath $pinCase.Source -ReportPath $pinCase.Coverage
         Assert-Equal $crossMode.Status 'Installed' 'cross-mode request reports the installed pinned font'
         Assert-Equal $pinCase.State.QueueCount 1 'cross-mode request does not overwrite or queue'
@@ -720,7 +856,7 @@ try {
     Assert-Equal $legacyMode.InstallationMode 'Built' 'legacy state without a mode is inferred as Built'
     Assert-True ((Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\lib\Finalize-Transaction.ps1')) -match 'installationMode') 'startup finalizer persists installation mode into finalized state'
 
-    'PASS Test-SystemTransaction.ps1: isolated queue, mode-aware install/restore/cancel, Pinned asset rejection, verification, and legacy state cases passed.'
+    'PASS Test-SystemTransaction.ps1: isolated boot finalization and cancellation retries, queue conflicts, ACL verification, and v1 compatibility.'
 } finally {
     Clear-IsolatedCase
     Reset-TestPinnedIdentity

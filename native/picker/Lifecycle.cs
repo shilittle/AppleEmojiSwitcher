@@ -4,7 +4,9 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
@@ -22,6 +24,8 @@ namespace AesPicker
         internal bool Enabled;
         internal bool Running;
         internal bool Ready;
+        internal string InstalledVersion;
+        internal string RunningVersion;
         internal bool StartupRegistered;
         internal int InjectedCount;
         internal string FailureReason;
@@ -55,6 +59,8 @@ namespace AesPicker
                 + ",\"enabled\":" + JsonBoolean(Enabled)
                 + ",\"running\":" + JsonBoolean(Running)
                 + ",\"ready\":" + JsonBoolean(Ready)
+                + ",\"installedVersion\":\"" + JsonString(InstalledVersion) + "\""
+                + ",\"runningVersion\":\"" + JsonString(RunningVersion) + "\""
                 + ",\"startupRegistered\":" + JsonBoolean(StartupRegistered)
                 + ",\"injectedCount\":0"
                 + ",\"failureReason\":\"" + JsonString(FailureReason) + "\"}";
@@ -122,21 +128,37 @@ namespace AesPicker
         internal readonly EventWaitHandle StopEvent;
         internal readonly EventWaitHandle ReadyEvent;
         internal readonly EventWaitHandle ShowEvent;
+        private readonly EventWaitHandle _legacyReadyEvent;
+        private readonly RegisteredWaitHandle _publishLegacyReady;
 
-        internal PanelRuntime(Mutex instanceMutex, EventWaitHandle stopEvent, EventWaitHandle readyEvent, EventWaitHandle showEvent)
+        internal PanelRuntime(Mutex instanceMutex, EventWaitHandle stopEvent, EventWaitHandle readyEvent, EventWaitHandle showEvent, EventWaitHandle legacyReadyEvent)
         {
             InstanceMutex = instanceMutex;
             StopEvent = stopEvent;
             ReadyEvent = readyEvent;
             ShowEvent = showEvent;
+            _legacyReadyEvent = legacyReadyEvent;
+            _publishLegacyReady = ThreadPool.RegisterWaitForSingleObject(ReadyEvent, delegate
+            {
+                lock (_legacyReadyEvent)
+                {
+                    if (!_legacyReadyEvent.SafeWaitHandle.IsClosed) _legacyReadyEvent.Set();
+                }
+            }, null, Timeout.Infinite, true);
         }
 
         public void Dispose()
         {
-            try { InstanceMutex.ReleaseMutex(); } catch (ApplicationException) { }
+            _publishLegacyReady.Unregister(null);
+            lock (_legacyReadyEvent)
+            {
+                _legacyReadyEvent.Reset();
+                _legacyReadyEvent.Close();
+            }
             StopEvent.Close();
             ReadyEvent.Close();
             ShowEvent.Close();
+            InstanceMutex.ReleaseMutex();
             InstanceMutex.Close();
         }
     }
@@ -150,6 +172,7 @@ namespace AesPicker
         private const string ImagesRelativePath = "picker-data\\images";
         private const string ManifestFileName = "install-manifest.txt";
         private const string RunValueName = "AppleEmojiSwitcher.PanelController";
+        private const string AssetsResourceName = "AesPicker.Assets";
         private const string UninstallPendingPrefix = "# uninstall-pending:";
         private static readonly string[] OptionalMetadataFiles = new string[] {
             "picker-data\\LICENSE.txt", "picker-data\\NOTO-LICENSE.txt",
@@ -158,7 +181,24 @@ namespace AesPicker
         private const int StopWaitMilliseconds = 8000;
         private const int ReadyWaitMilliseconds = 8000;
 
+        private sealed class PanelProcess
+        {
+            internal int Id;
+            internal string Path;
+            internal Version Version;
+        }
+
         internal static ControllerResult Enable()
+        {
+            return InstallAndStart("enable");
+        }
+
+        internal static ControllerResult Upgrade()
+        {
+            return InstallAndStart("upgrade");
+        }
+
+        private static ControllerResult InstallAndStart(string command)
         {
             try
             {
@@ -167,37 +207,77 @@ namespace AesPicker
                     string installRoot = GetInstallRoot();
                     EnsureNoReparsePoints(installRoot);
                     ThrowIfUninstallPending(installRoot);
+                    string controller = CombineUnder(installRoot, ControllerFileName);
+                    bool enableStartup = command == "enable";
 
-                    string sourceRoot = GetApplicationBaseDirectory();
-                    List<string> sourceFiles = GetSourcePayload(sourceRoot);
-                    bool stopped = StopPanelAndWait(GetWaitMilliseconds(StopWaitMilliseconds));
-                    if (!stopped)
+                    try
                     {
-                        return Result(false, "enable", "failed", "已有面板后台未在限定时间内停止，未覆盖文件。", "stop_timeout");
+                        if (PathsEqual(GetExecutingControllerPath(), controller))
+                        {
+                            if (GetInstalledVersion() == null)
+                            {
+                                throw new LifecycleException("installed_payload_invalid", "已安装的面板文件不完整。");
+                            }
+                            EnsureSessionReady(controller, false);
+                            if (enableStartup) SetStartupRegistration();
+                        }
+                        else
+                        {
+                            InstallPayload(installRoot, true, enableStartup);
+                        }
+                    }
+                    catch (LifecycleException ex)
+                    {
+                        if (enableStartup && ex.Reason == "startup_not_ready") RemoveOwnedStartupRegistration();
+                        throw;
                     }
 
-                    if (!IsSourceInstalledController(sourceRoot, installRoot))
-                    {
-                        InstallPayload(sourceRoot, installRoot, sourceFiles);
-                    }
-                    else
-                    {
-                        ValidateInstalledPayload(installRoot);
-                    }
-
-                    SetStartupRegistration();
-                    if (!StartPanelAndWaitForReady())
-                    {
-                        RemoveOwnedStartupRegistration();
-                        return Result(false, "enable", "failed", "面板后台没有在限定时间内就绪，已撤销登录启动项。", "startup_not_ready");
-                    }
-
-                    return Result(true, "enable", "enabled", "面板增强已安装并在当前会话启动；仍需完成人工验收。", string.Empty);
+                    return Result(true, command, enableStartup ? "enabled" : "upgraded", enableStartup
+                        ? "面板增强已安装、启动并设置为登录时启动。"
+                        : "面板已更新并在当前会话就绪。", string.Empty);
                 }
             }
             catch (Exception ex)
             {
-                return Result(false, "enable", "failed", "无法启用面板增强：" + ex.Message, GetFailureReason(ex));
+                return Failure(command, ex);
+            }
+        }
+
+        internal static ControllerResult StartSession(string command)
+        {
+            try
+            {
+                using (AcquireOperationLock())
+                {
+                    ThrowIfUninstallPending(GetInstallRoot());
+                    string controller = command == "start" && GetInstalledVersion() == GetExecutingVersion()
+                        ? CombineUnder(GetInstallRoot(), ControllerFileName)
+                        : GetExecutingControllerPath();
+                    bool show = command == "show";
+                    bool started = EnsureSessionReady(controller, show);
+                    return Result(true, command, started ? "running" : (show ? "show_signaled" : "already_running"),
+                        show ? "已请求显示当前会话的面板窗口。" : "面板已在当前会话就绪。", string.Empty);
+                }
+            }
+            catch (Exception ex)
+            {
+                return Failure(command, ex);
+            }
+        }
+
+        internal static ControllerResult Stop()
+        {
+            try
+            {
+                using (AcquireOperationLock())
+                {
+                    StopCurrentPanel();
+                    return Result(true, "stop", "stopped", "当前会话的面板已停止。", string.Empty);
+                }
+            }
+            catch (Exception ex)
+            {
+                return Failure("stop", ex);
             }
         }
 
@@ -208,16 +288,13 @@ namespace AesPicker
                 using (AcquireOperationLock())
                 {
                     RemoveOwnedStartupRegistration();
-                    if (!StopPanelAndWait(GetWaitMilliseconds(StopWaitMilliseconds)))
-                    {
-                        return Result(false, "disable", "failed", "登录启动项已移除，但面板后台没有在限定时间内停止。", "stop_timeout");
-                    }
+                    StopCurrentPanel();
                     return Result(true, "disable", "disabled", "面板增强已停用，当前用户的登录启动项已移除。", string.Empty);
                 }
             }
             catch (Exception ex)
             {
-                return Result(false, "disable", "failed", "无法停用面板增强：" + ex.Message, GetFailureReason(ex));
+                return Failure("disable", ex);
             }
         }
 
@@ -237,31 +314,30 @@ namespace AesPicker
                     if (!enabled)
                     {
                         RemoveOwnedStartupRegistration();
-                        return Result(true, "configure_startup", "startup_disabled", "登录启动项已移除，当前面板保持运行。", string.Empty);
+                        return Result(true, "configure_startup", "startup_disabled", "登录启动项已移除。", string.Empty);
                     }
 
-                    string sourceRoot = GetApplicationBaseDirectory();
-                    List<string> sourceFiles = GetSourcePayload(sourceRoot);
-                    if (!IsSourceInstalledController(sourceRoot, installRoot))
+                    if (GetInstalledVersion() == null)
                     {
-                        // A tray process may be portable while a different
-                        // Windows session still runs the installed controller.
-                        // Refuse the update before changing its manifest.
-                        EnsureInstalledControllerCanBeUpdated(installRoot);
-                        InstallPayload(sourceRoot, installRoot, sourceFiles);
+                        if (File.Exists(CombineUnder(installRoot, ControllerFileName)) || File.Exists(CombineUnder(installRoot, ManifestFileName)))
+                        {
+                            EnsureInstalledControllerCanBeUpdated(installRoot);
+                            throw new LifecycleException("installed_payload_invalid", "现有面板安装不完整，请先升级面板。");
+                        }
+                        // A portable copy needs a stable location for future logins.
+                        InstallPayload(installRoot, false, true);
                     }
                     else
                     {
-                        ValidateInstalledPayload(installRoot);
+                        SetStartupRegistration();
                     }
 
-                    SetStartupRegistration();
-                    return Result(true, "configure_startup", "startup_enabled", "已设置登录启动项，当前面板保持运行。", string.Empty);
+                    return Result(true, "configure_startup", "startup_enabled", "已设置登录启动项。", string.Empty);
                 }
             }
             catch (Exception ex)
             {
-                return Result(false, "configure_startup", "failed", "无法更新登录启动项：" + ex.Message, GetFailureReason(ex));
+                return Failure("configure_startup", ex);
             }
         }
 
@@ -269,10 +345,7 @@ namespace AesPicker
         {
             try
             {
-                bool installed = IsInstalled();
-                bool enabled = IsEnabled();
-                bool running = IsPanelRunning();
-                bool ready = IsPanelReady();
+                ControllerResult result = Result(true, "status", string.Empty, string.Empty, string.Empty);
                 bool uninstallPending = HasAnyUninstallPending(GetInstallRoot());
                 string state;
                 string message;
@@ -281,19 +354,19 @@ namespace AesPicker
                     state = "uninstall_pending";
                     message = "卸载清理仍在等待或需要重试；在此之前不会启动面板。";
                 }
-                else if (running)
+                else if (result.Running)
                 {
-                    state = ready ? "running" : "starting";
-                    message = ready
-                        ? (installed ? "面板增强正在当前会话中运行；仍需完成人工验收。" : "便携面板正在当前会话中运行，尚未安装登录启动项。")
+                    state = result.Ready ? "running" : "starting";
+                    message = result.Ready
+                        ? "面板正在当前会话运行。"
                         : "面板进程已获得会话锁，但尚未报告就绪。";
                 }
-                else if (!installed)
+                else if (!result.Installed)
                 {
                     state = "uninstalled";
                     message = "面板增强尚未安装。";
                 }
-                else if (!enabled)
+                else if (!result.Enabled)
                 {
                     state = "disabled";
                     message = "面板增强已安装但未启用。";
@@ -303,15 +376,13 @@ namespace AesPicker
                     state = "enabled";
                     message = "面板增强已启用，将在当前用户下次登录时启动。";
                 }
-                ControllerResult result = ControllerResult.Create(true, "status", state, message, installed, enabled, string.Empty);
-                result.Running = running;
-                result.Ready = ready;
-                result.StartupRegistered = enabled;
+                result.State = state;
+                result.Message = message;
                 return result;
             }
             catch (Exception ex)
             {
-                return Result(false, "status", "failed", "无法读取面板状态：" + ex.Message, GetFailureReason(ex));
+                return Failure("status", ex);
             }
         }
 
@@ -324,7 +395,7 @@ namespace AesPicker
                     ControllerResult disabled = Disable();
                     if (!disabled.Success)
                     {
-                        return ControllerResult.Create(false, "uninstall", "failed", "面板后台尚未停止，未删除安装文件。", IsInstalled(), IsEnabled(), disabled.FailureReason);
+                        return Result(false, "uninstall", "failed", "面板后台尚未停止，未删除安装文件。", disabled.FailureReason);
                     }
 
                     string installRoot = GetInstallRoot();
@@ -340,7 +411,7 @@ namespace AesPicker
 
                     List<string> files = ReadManifest(installRoot);
                     files.Add(ManifestFileName);
-                    string currentController = Path.Combine(GetApplicationBaseDirectory(), ControllerFileName);
+                    string currentController = GetExecutingControllerPath();
                     string installedController = CombineUnder(installRoot, ControllerFileName);
                     if (PathsEqual(currentController, installedController))
                     {
@@ -354,36 +425,30 @@ namespace AesPicker
             }
             catch (Exception ex)
             {
-                return Result(false, "uninstall", "failed", "无法卸载面板增强：" + ex.Message, GetFailureReason(ex));
+                return Failure("uninstall", ex);
             }
         }
 
-        internal static bool IsInstalled()
+        private static Version GetInstalledVersion()
         {
-            try
-            {
-                string root = GetInstallRoot();
-                string controller = CombineUnder(root, ControllerFileName);
-                if (!File.Exists(controller) || (File.GetAttributes(controller) & FileAttributes.ReparsePoint) != 0)
-                {
-                    return false;
-                }
+            string root = GetInstallRoot();
+            string controller = CombineUnder(root, ControllerFileName);
+            if (!File.Exists(controller)) return null;
+            EnsureNoReparsePoints(controller);
+            Version version;
+            bool embedded;
+            try { version = InspectInstalledController(controller, out embedded); }
+            catch (BadImageFormatException) { return null; }
+            catch (FileNotFoundException) { return null; }
+            if (version == null) return null;
 
-                if (HasEmbeddedAssets())
-                {
-                    // A resource-backed controller intentionally has no loose
-                    // catalog.  Its manifest proves this directory is ours,
-                    // and the resource check avoids recognizing a damaged or
-                    // unrelated PanelController.exe as an installed release.
-                    return IsOwnedEmbeddedInstalledController(root, controller);
-                }
-
-                return File.Exists(CombineUnder(root, CatalogRelativePath));
-            }
-            catch
+            if (embedded)
             {
-                return false;
+                return ReadManifestIfPresent(root).Contains(ControllerFileName, StringComparer.OrdinalIgnoreCase) ? version : null;
             }
+            string catalog = CombineUnder(root, CatalogRelativePath);
+            EnsureNoReparsePoints(catalog);
+            return File.Exists(catalog) ? version : null;
         }
 
         internal static bool IsEnabled()
@@ -433,30 +498,43 @@ namespace AesPicker
             catch (Exception ex)
             {
                 try { RecordUninstallFailure(ex); } catch { }
-                return Result(false, "cleanup", "failed", "内部清理失败：" + ex.Message, GetFailureReason(ex));
+                return Failure("cleanup", ex);
             }
         }
 
         internal static string GetInstalledDataRootOrCurrent()
         {
             string current = CombineUnder(GetApplicationBaseDirectory(), "picker-data");
-            if (File.Exists(CombineUnder(current, "catalog.tsv")))
+            if (HasEmbeddedAssets() || File.Exists(CombineUnder(current, "catalog.tsv")))
             {
                 return current;
             }
             string installed = GetInstallRoot();
-            if (File.Exists(CombineUnder(installed, CatalogRelativePath)))
+            if (GetInstalledVersion() == GetExecutingVersion())
             {
                 return CombineUnder(installed, "picker-data");
             }
             return CombineUnder(GetApplicationBaseDirectory(), "picker-data");
         }
 
-        internal static PanelRuntime TryAcquireRuntime()
+        internal static PanelRuntime TryAcquireRuntime(bool managedLaunch)
+        {
+            using (IDisposable operation = managedLaunch ? null : AcquireOperationLock())
+            {
+                ThrowIfUninstallPending(GetInstallRoot());
+                return TryAcquireRuntime();
+            }
+        }
+
+        private static PanelRuntime TryAcquireRuntime()
         {
             string mutexName = GetObjectName("instance");
             Mutex mutex = new Mutex(false, mutexName);
             bool acquired = false;
+            EventWaitHandle stop = null;
+            EventWaitHandle ready = null;
+            EventWaitHandle show = null;
+            EventWaitHandle legacyReady = null;
             try
             {
                 try { acquired = mutex.WaitOne(0); }
@@ -466,14 +544,23 @@ namespace AesPicker
                     mutex.Close();
                     return null;
                 }
-                EventWaitHandle stop = new EventWaitHandle(false, EventResetMode.ManualReset, GetObjectName("stop"));
-                EventWaitHandle ready = new EventWaitHandle(false, EventResetMode.ManualReset, GetObjectName("ready"));
-                EventWaitHandle show = new EventWaitHandle(false, EventResetMode.AutoReset, GetObjectName("show"));
-                return new PanelRuntime(mutex, stop, ready, show);
+                stop = new EventWaitHandle(false, EventResetMode.ManualReset, GetObjectName("stop"));
+                ready = new EventWaitHandle(false, EventResetMode.ManualReset, GetReadyEventName(GetCurrentProcessId(), GetExecutingVersion()));
+                show = new EventWaitHandle(false, EventResetMode.AutoReset, GetObjectName("show"));
+                legacyReady = new EventWaitHandle(false, EventResetMode.ManualReset, GetObjectName("ready"));
+                stop.Reset();
+                ready.Reset();
+                show.Reset();
+                legacyReady.Reset();
+                return new PanelRuntime(mutex, stop, ready, show, legacyReady);
             }
             catch
             {
-                if (acquired) { try { mutex.ReleaseMutex(); } catch (ApplicationException) { } }
+                if (stop != null) stop.Close();
+                if (ready != null) ready.Close();
+                if (show != null) show.Close();
+                if (legacyReady != null) legacyReady.Close();
+                if (acquired) mutex.ReleaseMutex();
                 mutex.Close();
                 throw;
             }
@@ -525,21 +612,32 @@ namespace AesPicker
             }
         }
 
-        internal static bool SignalShow()
+        internal static void ShowExistingPanel()
+        {
+            PanelProcess running = GetRunningPanel();
+            if (running == null)
+            {
+                throw new LifecycleException("show_target_exited", "面板实例已退出。");
+            }
+            WaitForExistingPanel(running, GetExecutingVersion(), true);
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool AllowSetForegroundWindow(int processId);
+
+        private static bool SignalShow(int processId)
         {
             try
             {
-                EventWaitHandle show = EventWaitHandle.OpenExisting(GetObjectName("show"));
-                using (show)
+                using (EventWaitHandle show = EventWaitHandle.OpenExisting(GetObjectName("show")))
                 {
-                    show.Set();
+                    if (GetPanelProcessId() != processId) return false;
+                    AllowSetForegroundWindow(processId);
+                    return show.Set();
                 }
-                return true;
             }
             catch (WaitHandleCannotBeOpenedException)
             {
-                // A just-exited foreground instance is indistinguishable from
-                // no instance.  Report it so `show` does not claim success.
                 return false;
             }
         }
@@ -579,10 +677,39 @@ namespace AesPicker
 
         private static ControllerResult Result(bool success, string command, string state, string message, string reason)
         {
-            ControllerResult result = ControllerResult.Create(success, command, state, message, IsInstalled(), IsEnabled(), reason);
-            result.Running = IsPanelRunning();
-            result.Ready = result.Running && IsPanelReady();
+            Version installed = GetInstalledVersion();
+            PanelProcess running = GetRunningPanel();
+            ControllerResult result = ControllerResult.Create(success, command, state, message, installed != null, IsEnabled(), reason);
+            result.InstalledVersion = FormatVersion(installed);
+            result.Running = running != null;
+            if (running != null)
+            {
+                result.RunningVersion = FormatVersion(running.Version);
+                result.Ready = IsPanelReady(running.Id, running.Version);
+            }
             return result;
+        }
+
+        internal static ControllerResult Failure(string command, Exception exception)
+        {
+            string reason = GetFailureReason(exception);
+            string message = exception.Message;
+            try { return Result(false, command, "failed", message, reason); }
+            catch (Exception)
+            {
+                return ControllerResult.Create(false, command, "failed", message, false, false, reason);
+            }
+        }
+
+        private static string FormatVersion(Version version)
+        {
+            if (version == null) return string.Empty;
+            return version.ToString(version.Revision > 0 ? 4 : 3);
+        }
+
+        private static Version GetExecutingVersion()
+        {
+            return Assembly.GetExecutingAssembly().GetName().Version;
         }
 
         private static string GetApplicationBaseDirectory()
@@ -681,19 +808,11 @@ namespace AesPicker
         private static List<string> GetSourcePayload(string sourceRoot)
         {
             EnsureNoReparsePoints(sourceRoot);
-            string controller = GetSourcePayloadFile(sourceRoot, ControllerFileName);
             string catalog = CombineUnder(sourceRoot, CatalogRelativePath);
             string images = CombineUnder(sourceRoot, ImagesRelativePath);
-            if (!File.Exists(controller))
-            {
-                throw new LifecycleException("source_controller_missing", "便携包缺少 PanelController.exe。 ");
-            }
 
             if (HasEmbeddedAssets())
             {
-                // A downloaded executable may retain its public release name.
-                // The executable that is actually running is the sole payload;
-                // all picker data is loaded from its embedded resource.
                 return new List<string>(new string[] { ControllerFileName });
             }
 
@@ -765,74 +884,137 @@ namespace AesPicker
             }
         }
 
-        private static void InstallPayload(string sourceRoot, string installRoot, List<string> sourceFiles)
+        private static void InstallPayload(string installRoot, bool start, bool enableStartup)
         {
+            string sourceController = GetExecutingControllerPath();
+            string sourceRoot = Path.GetDirectoryName(sourceController);
+            List<string> sourceFiles = GetSourcePayload(sourceRoot);
+            List<string> previousFiles = ReadManifestIfPresent(installRoot);
             string baseRoot = GetManagedBaseRoot();
             EnsureDirectorySafe(baseRoot);
-            EnsureNoReparsePoints(installRoot);
             string staging = CombineUnder(baseRoot, "panel.staging-" + Guid.NewGuid().ToString("N"));
+            string incoming = CombineUnder(staging, "incoming");
+            string originals = CombineUnder(staging, "originals");
+            List<string> changedFiles = new List<string>();
+            PanelProcess previousPanel = null;
+            bool previousStopped = false;
+            bool retainOriginals = false;
+            Process candidate = null;
             try
             {
-                EnsureDirectorySafe(staging);
-                int i;
-                for (i = 0; i < sourceFiles.Count; i++)
+                foreach (string relative in sourceFiles)
                 {
-                    string relative = sourceFiles[i];
-                    CopyFileSafe(GetSourcePayloadFile(sourceRoot, relative), CombineUnder(staging, relative));
+                    string source = relative == ControllerFileName ? sourceController : CombineUnder(sourceRoot, relative);
+                    CopyFileSafe(source, CombineUnder(incoming, relative));
+                }
+                WriteManifest(incoming, sourceFiles);
+
+                if (start)
+                {
+                    previousPanel = GetRunningPanel();
+                    StopCurrentPanel(previousPanel == null ? 0 : previousPanel.Id);
+                    previousStopped = previousPanel != null;
+                }
+                EnsureInstalledControllerCanBeUpdated(installRoot);
+
+                foreach (string relative in sourceFiles)
+                {
+                    ReplacePayloadFile(installRoot, incoming, originals, relative, changedFiles);
+                }
+                if (start)
+                {
+                    string controller = CombineUnder(installRoot, ControllerFileName);
+                    candidate = LaunchPanel(controller, GetExecutingVersion(), false);
+                    WaitForPanelReady(candidate, GetExecutingVersion());
                 }
 
-                List<string> previous = ReadManifestIfPresent(installRoot);
-                List<string> tracked = MergeManifestEntries(previous, sourceFiles);
-                EnsureDirectorySafe(installRoot);
-                WriteManifest(installRoot, tracked);
-
-                for (i = 0; i < sourceFiles.Count; i++)
+                // Legacy assets remain at their original paths until the installed
+                // candidate owns the session and has reported UI readiness.
+                foreach (string relative in previousFiles.Except(sourceFiles, StringComparer.OrdinalIgnoreCase))
                 {
-                    string relative = sourceFiles[i];
-                    CopyFileSafe(CombineUnder(staging, relative), CombineUnder(installRoot, relative));
+                    string target = CombineUnder(installRoot, relative);
+                    EnsureNoReparsePoints(target);
+                    if (File.Exists(target))
+                    {
+                        string original = CombineUnder(originals, relative);
+                        EnsureDirectorySafe(Path.GetDirectoryName(original));
+                        File.Move(target, original);
+                        changedFiles.Add(relative);
+                    }
                 }
-
-                DeleteEntriesNotInNewPayload(installRoot, previous, sourceFiles);
-                WriteManifest(installRoot, sourceFiles);
+                ReplacePayloadFile(installRoot, incoming, originals, ManifestFileName, changedFiles);
+                if (candidate != null && (candidate.HasExited || !IsPanelReady(candidate.Id, GetExecutingVersion())))
+                {
+                    throw new LifecycleException("startup_not_ready", "新版面板在升级提交前已退出或失去就绪状态。");
+                }
+                if (enableStartup) SetStartupRegistration();
+            }
+            catch (Exception failure)
+            {
+                try
+                {
+                    if (candidate != null) StopLaunchedPanel(candidate);
+                    RestorePayload(installRoot, originals, changedFiles);
+                    if (previousStopped)
+                    {
+                        using (Process process = LaunchPanel(previousPanel.Path, previousPanel.Version, false))
+                        {
+                            WaitForPanelReady(process, previousPanel.Version);
+                        }
+                    }
+                }
+                catch (Exception rollback)
+                {
+                    retainOriginals = changedFiles.Any(relative => File.Exists(CombineUnder(originals, relative)));
+                    throw new LifecycleException("upgrade_rollback_failed", failure.Message + " 恢复面板失败：" + rollback.Message
+                        + (retainOriginals ? " 原文件位于 " + originals + "。" : string.Empty));
+                }
+                throw;
             }
             finally
             {
-                DeleteStagingDirectory(staging);
+                if (candidate != null) candidate.Dispose();
+                if (!retainOriginals) DeleteStagingDirectory(staging);
             }
         }
 
-        private static void ValidateInstalledPayload(string installRoot)
+        private static void ReplacePayloadFile(string installRoot, string incoming, string originals, string relative, List<string> changedFiles)
         {
-            EnsureNoReparsePoints(installRoot);
-            string controller = CombineUnder(installRoot, ControllerFileName);
-            if (HasEmbeddedAssets())
+            string target = CombineUnder(installRoot, relative);
+            string source = CombineUnder(incoming, relative);
+            EnsureNoReparsePoints(target);
+            if (File.Exists(target))
             {
-                if (!IsOwnedEmbeddedInstalledController(installRoot, controller))
+                string original = CombineUnder(originals, relative);
+                EnsureDirectorySafe(Path.GetDirectoryName(original));
+                try
                 {
-                    throw new LifecycleException("installed_payload_invalid", "已安装的内嵌面板文件不完整。 ");
+                    File.Replace(source, target, original);
                 }
-                return;
+                finally
+                {
+                    if (File.Exists(original)) changedFiles.Add(relative);
+                }
             }
-            if (!File.Exists(controller) || !File.Exists(CombineUnder(installRoot, CatalogRelativePath)))
+            else
             {
-                throw new LifecycleException("installed_payload_invalid", "已安装的面板文件不完整。 ");
+                EnsureDirectorySafe(Path.GetDirectoryName(target));
+                File.Move(source, target);
+                changedFiles.Add(relative);
             }
         }
 
-        private static string GetSourcePayloadFile(string sourceRoot, string relative)
+        private static void RestorePayload(string installRoot, string originals, List<string> changedFiles)
         {
-            if (HasEmbeddedAssets() && string.Equals(relative, ControllerFileName, StringComparison.OrdinalIgnoreCase))
+            for (int i = changedFiles.Count - 1; i >= 0; i--)
             {
-                return GetExecutingControllerPath();
+                string target = CombineUnder(installRoot, changedFiles[i]);
+                string original = CombineUnder(originals, changedFiles[i]);
+                EnsureNoReparsePoints(target);
+                if (!File.Exists(original)) File.Delete(target);
+                else if (File.Exists(target)) File.Replace(original, target, null);
+                else File.Move(original, target);
             }
-            return CombineUnder(sourceRoot, relative);
-        }
-
-        private static bool IsSourceInstalledController(string sourceRoot, string installRoot)
-        {
-            return HasEmbeddedAssets()
-                ? PathsEqual(GetExecutingControllerPath(), CombineUnder(installRoot, ControllerFileName))
-                : PathsEqual(sourceRoot, installRoot);
         }
 
         private static void EnsureInstalledControllerCanBeUpdated(string installRoot)
@@ -858,22 +1040,8 @@ namespace AesPicker
 
         private static string GetExecutingControllerPath()
         {
-            string path = null;
-            try
-            {
-                Assembly executing = Assembly.GetExecutingAssembly();
-                if (executing != null)
-                {
-                    path = executing.Location;
-                }
-            }
-            catch { }
-            if (string.IsNullOrEmpty(path))
-            {
-                Assembly entry = Assembly.GetEntryAssembly();
-                path = entry == null ? null : entry.Location;
-            }
-            if (string.IsNullOrEmpty(path) || !File.Exists(path))
+            string path = Assembly.GetExecutingAssembly().Location;
+            if (!File.Exists(path))
             {
                 throw new LifecycleException("source_controller_missing", "无法定位正在运行的 PanelController.exe。 ");
             }
@@ -884,42 +1052,22 @@ namespace AesPicker
 
         private static bool HasEmbeddedAssets()
         {
-#if AES_LIFECYCLE_STUB
-            return false;
-#else
-            return PickerAssets.IsEmbedded;
-#endif
+            return Assembly.GetExecutingAssembly().GetManifestResourceInfo(AssetsResourceName) != null;
         }
 
-        private static bool IsOwnedEmbeddedInstalledController(string installRoot, string controller)
+        private static Version InspectInstalledController(string controller, out bool embedded)
         {
-            if (!File.Exists(controller) || (File.GetAttributes(controller) & FileAttributes.ReparsePoint) != 0)
-            {
-                return false;
-            }
-            List<string> files = ReadManifest(installRoot);
-            if (!files.Contains(ControllerFileName))
-            {
-                return false;
-            }
+            byte[] image = File.ReadAllBytes(controller);
+            AppDomain inspectionDomain = AppDomain.CreateDomain("AppleEmojiSwitcher.PanelMetadata");
             try
             {
-                byte[] image = File.ReadAllBytes(controller);
-                AppDomain inspectionDomain = AppDomain.CreateDomain("AppleEmojiSwitcher.PanelMetadata." + Guid.NewGuid().ToString("N"));
-                try
-                {
-                    string inspectorAssembly = Assembly.GetExecutingAssembly().Location;
-                    EmbeddedControllerInspector inspector = (EmbeddedControllerInspector)inspectionDomain.CreateInstanceFromAndUnwrap(inspectorAssembly, typeof(EmbeddedControllerInspector).FullName);
-                    return inspector.HasEmbeddedAssets(image);
-                }
-                finally
-                {
-                    AppDomain.Unload(inspectionDomain);
-                }
+                string inspectorAssembly = Assembly.GetExecutingAssembly().Location;
+                EmbeddedControllerInspector inspector = (EmbeddedControllerInspector)inspectionDomain.CreateInstanceFromAndUnwrap(inspectorAssembly, typeof(EmbeddedControllerInspector).FullName);
+                return inspector.ReadPanelVersion(image, AssetsResourceName, out embedded);
             }
-            catch
+            finally
             {
-                return false;
+                AppDomain.Unload(inspectionDomain);
             }
         }
 
@@ -954,7 +1102,7 @@ namespace AesPicker
             int i;
             for (i = 0; i < lines.Length; i++)
             {
-                string entry = lines[i].Trim();
+                string entry = lines[i].Trim().Replace('/', '\\');
                 if (entry.Length == 0 || entry.StartsWith("#", StringComparison.Ordinal))
                 {
                     continue;
@@ -963,7 +1111,7 @@ namespace AesPicker
                 {
                     throw new LifecycleException("invalid_manifest", "安装清单含有不允许的路径，已停止清理。 ");
                 }
-                if (!result.Contains(entry))
+                if (!result.Contains(entry, StringComparer.OrdinalIgnoreCase))
                 {
                     result.Add(entry);
                 }
@@ -990,33 +1138,6 @@ namespace AesPicker
                 contents.AppendLine(files[i]);
             }
             File.WriteAllText(manifest, contents.ToString(), new UTF8Encoding(false));
-        }
-
-        private static List<string> MergeManifestEntries(IList<string> first, IList<string> second)
-        {
-            List<string> result = new List<string>();
-            int i;
-            for (i = 0; i < first.Count; i++)
-            {
-                if (!result.Contains(first[i])) { result.Add(first[i]); }
-            }
-            for (i = 0; i < second.Count; i++)
-            {
-                if (!result.Contains(second[i])) { result.Add(second[i]); }
-            }
-            return result;
-        }
-
-        private static void DeleteEntriesNotInNewPayload(string installRoot, IList<string> previous, IList<string> current)
-        {
-            int i;
-            for (i = 0; i < previous.Count; i++)
-            {
-                if (!current.Contains(previous[i]))
-                {
-                    DeleteOneManifestOwnedFile(installRoot, previous[i]);
-                }
-            }
         }
 
         private static void DeleteManifestOwnedFiles(string installRoot, IList<string> files)
@@ -1072,81 +1193,148 @@ namespace AesPicker
             }
         }
 
-        private static bool StartPanelAndWaitForReady()
+        private static bool EnsureSessionReady(string controller, bool show)
         {
-            if (IsPanelRunning())
+            Version version = GetExecutingVersion();
+            PanelProcess running = GetRunningPanel();
+            if (running != null)
             {
-                return WaitForReadySignal(GetWaitMilliseconds(ReadyWaitMilliseconds));
+                WaitForExistingPanel(running, version, show);
+                return false;
             }
 
-            EventWaitHandle ready = new EventWaitHandle(false, EventResetMode.ManualReset, GetObjectName("ready"));
-            try
+            using (Process process = LaunchPanel(controller, version, show))
             {
-                ready.Reset();
-                ProcessStartInfo info = new ProcessStartInfo();
-                info.FileName = CombineUnder(GetInstallRoot(), ControllerFileName);
-                info.Arguments = "run --background";
-                info.WorkingDirectory = GetInstallRoot();
-                // The executable and its arguments are fixed local paths.
-                // Shell activation prevents the long-lived UI from inheriting
-                // the controller's redirected stdout/stderr pipe.
-                info.UseShellExecute = true;
-                info.WindowStyle = ProcessWindowStyle.Hidden;
-                using (Process process = Process.Start(info))
+                try { WaitForPanelReady(process, version); }
+                catch
                 {
-                    if (process == null)
-                    {
-                        return false;
-                    }
-                    return ready.WaitOne(GetWaitMilliseconds(ReadyWaitMilliseconds)) && IsPanelRunning() && IsPanelReady();
+                    StopLaunchedPanel(process);
+                    throw;
                 }
             }
-            finally
+            return true;
+        }
+
+        private static void WaitForExistingPanel(PanelProcess running, Version expectedVersion, bool show)
+        {
+            CheckRunningVersion(running.Version, expectedVersion);
+            using (Process process = Process.GetProcessById(running.Id))
             {
-                ready.Close();
+                WaitForPanelReady(process, expectedVersion);
+            }
+            if (show && !SignalShow(running.Id))
+            {
+                throw new LifecycleException("show_target_exited", "面板实例已退出。");
             }
         }
 
-        private static bool StopPanelAndWait(int timeoutMilliseconds)
+        private static void CheckRunningVersion(Version actualVersion, Version expectedVersion)
         {
-            if (!IsPanelRunning())
+            if (actualVersion != expectedVersion)
             {
-                return true;
+                throw new LifecycleException("running_version_mismatch", "当前会话运行的面板版本是 " + FormatVersion(actualVersion)
+                    + "，请求使用版本 " + FormatVersion(expectedVersion) + "。");
             }
+        }
 
-            try
-            {
-                EventWaitHandle stop = EventWaitHandle.OpenExisting(GetObjectName("stop"));
-                using (stop)
-                {
-                    stop.Set();
-                }
-            }
-            catch (WaitHandleCannotBeOpenedException)
-            {
-                return !IsPanelRunning();
-            }
+        private static Process LaunchPanel(string controller, Version version, bool show)
+        {
+            ProcessStartInfo info = new ProcessStartInfo();
+            info.FileName = controller;
+            info.Arguments = show ? "show --background" : "run --background";
+            if (UsesProcessReadyEvent(version)) info.Arguments += " --managed-launch";
+            info.WorkingDirectory = Path.GetDirectoryName(controller);
+            // The long-lived UI must not inherit the caller's JSON output pipes.
+            info.UseShellExecute = true;
+            info.WindowStyle = ProcessWindowStyle.Hidden;
+            Process process = Process.Start(info);
+            if (process == null) throw new LifecycleException("startup_failed", "无法启动面板进程。");
+            return process;
+        }
 
+        private static void WaitForPanelReady(Process process, Version expectedVersion)
+        {
             Stopwatch watch = Stopwatch.StartNew();
-            while (watch.ElapsedMilliseconds < timeoutMilliseconds)
+            int timeout = GetWaitMilliseconds(ReadyWaitMilliseconds);
+            int processId = process.Id;
+            while (!process.HasExited)
             {
-                if (!IsPanelRunning())
+                if (IsPanelReady(processId, expectedVersion))
                 {
-                    return true;
+                    PanelProcess ready = ReadPanelProcess(process);
+                    if (ready == null) break;
+                    CheckRunningVersion(ready.Version, expectedVersion);
+                    if (GetPanelProcessId() == processId) return;
                 }
-                Thread.Sleep(50);
+                if (watch.ElapsedMilliseconds >= timeout) break;
+                Thread.Sleep(35);
             }
-            return !IsPanelRunning();
+            throw new LifecycleException("startup_not_ready", "面板进程未报告就绪。");
         }
 
-        private static bool WaitForReadySignal(int timeoutMilliseconds)
+        private static void StopCurrentPanel()
+        {
+            StopCurrentPanel(GetPanelProcessId());
+        }
+
+        private static void StopCurrentPanel(int processId)
+        {
+            if (processId != 0)
+            {
+                Process process;
+                try { process = Process.GetProcessById(processId); }
+                catch (ArgumentException) { process = null; }
+                if (process != null)
+                {
+                    using (process)
+                    {
+                        if (!TryStopProcess(process))
+                        {
+                            throw new LifecycleException("stop_timeout", "当前会话的面板未在限定时间内退出。");
+                        }
+                    }
+                }
+            }
+            if (GetPanelProcessId() != 0)
+            {
+                throw new LifecycleException("stop_timeout", "当前会话仍有面板进程运行。");
+            }
+        }
+
+        private static void StopLaunchedPanel(Process process)
+        {
+            if (TryStopProcess(process)) return;
+            try { process.Kill(); }
+            catch (InvalidOperationException) { if (!process.HasExited) throw; }
+            if (!process.WaitForExit(GetWaitMilliseconds(StopWaitMilliseconds)))
+            {
+                throw new LifecycleException("stop_timeout", "本次启动的面板进程未退出。");
+            }
+        }
+
+        private static bool TryStopProcess(Process process)
+        {
+            int timeout = GetWaitMilliseconds(StopWaitMilliseconds);
+            Stopwatch watch = Stopwatch.StartNew();
+            while (!process.HasExited)
+            {
+                if (TrySignalStop(process.Id))
+                {
+                    return process.WaitForExit(Math.Max(0, timeout - (int)watch.ElapsedMilliseconds));
+                }
+                if (watch.ElapsedMilliseconds >= timeout) break;
+                Thread.Sleep(35);
+            }
+            return process.HasExited;
+        }
+
+        private static bool TrySignalStop(int processId)
         {
             try
             {
-                EventWaitHandle ready = EventWaitHandle.OpenExisting(GetObjectName("ready"));
-                using (ready)
+                using (EventWaitHandle stop = EventWaitHandle.OpenExisting(GetObjectName("stop")))
                 {
-                    return ready.WaitOne(timeoutMilliseconds) && IsPanelRunning() && IsPanelReady();
+                    return GetPanelProcessId() == processId && stop.Set();
                 }
             }
             catch (WaitHandleCannotBeOpenedException)
@@ -1155,54 +1343,85 @@ namespace AesPicker
             }
         }
 
-        private static bool IsPanelRunning()
+        private static int GetPanelProcessId()
         {
-            Mutex mutex = null;
-            bool acquired = false;
             try
             {
-                mutex = Mutex.OpenExisting(GetObjectName("instance"));
-                try
+                using (Mutex mutex = Mutex.OpenExisting(GetObjectName("instance")))
                 {
-                    acquired = mutex.WaitOne(0);
+                    // All released controllers use this mutex. Its owner identifies
+                    // the panel even while another controller command is running.
+                    LifecycleNativeMethods.MutexOwner owner;
+                    int status = LifecycleNativeMethods.NtQueryMutant(mutex.SafeWaitHandle, LifecycleNativeMethods.MutantOwnerInformation,
+                        out owner, IntPtr.Size * 2, IntPtr.Zero);
+                    if (status < 0)
+                    {
+                        throw new LifecycleException("runtime_query_failed", "无法查询面板会话锁持有者，NTSTATUS 0x"
+                            + status.ToString("X8", CultureInfo.InvariantCulture) + "。");
+                    }
+                    return owner.ProcessId.ToInt32();
                 }
-                catch (AbandonedMutexException)
-                {
-                    acquired = true;
-                }
-                return !acquired;
             }
             catch (WaitHandleCannotBeOpenedException)
             {
-                return false;
-            }
-            finally
-            {
-                if (acquired && mutex != null)
-                {
-                    try { mutex.ReleaseMutex(); } catch (ApplicationException) { }
-                }
-                if (mutex != null)
-                {
-                    mutex.Close();
-                }
+                return 0;
             }
         }
 
-        private static bool IsPanelReady()
+        private static PanelProcess GetRunningPanel()
+        {
+            int processId = GetPanelProcessId();
+            if (processId == 0) return null;
+            Process process;
+            try { process = Process.GetProcessById(processId); }
+            catch (ArgumentException) { return null; }
+            using (process) { return ReadPanelProcess(process); }
+        }
+
+        private static PanelProcess ReadPanelProcess(Process process)
+        {
+            if (process.HasExited) return null;
+            string path;
+            try
+            {
+                path = process.MainModule.FileName;
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                if (process.HasExited) return null;
+                throw;
+            }
+            return new PanelProcess { Id = process.Id, Path = path, Version = AssemblyName.GetAssemblyName(path).Version };
+        }
+
+        private static bool IsPanelReady(int processId, Version version)
         {
             try
             {
-                EventWaitHandle ready = EventWaitHandle.OpenExisting(GetObjectName("ready"));
-                using (ready)
+                using (EventWaitHandle ready = EventWaitHandle.OpenExisting(GetReadyEventName(processId, version)))
                 {
-                    return ready.WaitOne(0);
+                    return ready.WaitOne(0) && GetPanelProcessId() == processId;
                 }
             }
             catch (WaitHandleCannotBeOpenedException)
             {
                 return false;
             }
+        }
+
+        private static bool UsesProcessReadyEvent(Version version)
+        {
+            return version.Major >= 2;
+        }
+
+        private static string GetReadyEventName(int processId, Version version)
+        {
+            return GetObjectName(UsesProcessReadyEvent(version) ? "ready." + processId.ToString(CultureInfo.InvariantCulture) : "ready");
+        }
+
+        private static int GetCurrentProcessId()
+        {
+            using (Process process = Process.GetCurrentProcess()) { return process.Id; }
         }
 
         private static string GetObjectName(string item)
@@ -1210,8 +1429,10 @@ namespace AesPicker
             string sid;
             try
             {
-                WindowsIdentity identity = WindowsIdentity.GetCurrent();
-                sid = identity != null && identity.User != null ? identity.User.Value : Environment.UserName;
+                using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
+                {
+                    sid = identity.User.Value;
+                }
             }
             catch
             {
@@ -1224,7 +1445,8 @@ namespace AesPicker
                 char c = sid[i];
                 safeSid.Append(char.IsLetterOrDigit(c) ? c : '_');
             }
-            int sessionId = Process.GetCurrentProcess().SessionId;
+            int sessionId;
+            using (Process process = Process.GetCurrentProcess()) { sessionId = process.SessionId; }
             string testSuffix = string.Empty;
             if (IsLifecycleTestMode())
             {
@@ -1529,14 +1751,12 @@ namespace AesPicker
     // process, while never executing code from the controller being checked.
     public sealed class EmbeddedControllerInspector : MarshalByRefObject
     {
-        public bool HasEmbeddedAssets(byte[] image)
+        public Version ReadPanelVersion(byte[] image, string resourceName, out bool embedded)
         {
-            if (image == null || image.Length == 0)
-            {
-                return false;
-            }
             Assembly assembly = Assembly.ReflectionOnlyLoad(image);
-            return assembly.GetManifestResourceInfo("AesPicker.Assets") != null;
+            embedded = assembly.GetManifestResourceInfo(resourceName) != null;
+            return assembly.EntryPoint != null && assembly.EntryPoint.DeclaringType.FullName == "AesPicker.Program"
+                ? assembly.GetName().Version : null;
         }
 
         public override object InitializeLifetimeService()
@@ -1547,6 +1767,18 @@ namespace AesPicker
 
     internal static class LifecycleNativeMethods
     {
+        internal const int MutantOwnerInformation = 1;
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct MutexOwner
+        {
+            internal IntPtr ProcessId;
+            internal IntPtr ThreadId;
+        }
+
+        [DllImport("ntdll.dll")]
+        internal static extern int NtQueryMutant(Microsoft.Win32.SafeHandles.SafeWaitHandle handle, int informationClass, out MutexOwner information, int informationLength, IntPtr returnLength);
+
         [System.Runtime.InteropServices.DllImport("kernel32.dll")]
         internal static extern IntPtr GetConsoleWindow();
 

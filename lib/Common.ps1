@@ -125,6 +125,183 @@ function Get-AesProperty {
     return $property.Value
 }
 
+function Test-AesAdministrator {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+        return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    }
+    finally { $identity.Dispose() }
+}
+
+function Get-AesOperationPolicy {
+    param($State, [switch]$Cli)
+
+    $status = [string](Get-AesProperty $State 'Status')
+    $supported = [bool](Get-AesProperty $State 'Supported')
+    $backupValid = [bool](Get-AesProperty $State 'BackupValid')
+    $native = $status -in @('Original', 'OriginalWithBackup')
+    $pending = $status -in @('PendingInstall', 'PendingRestore')
+    $finalizing = $status -eq 'Finalizing'
+    $retryCancel = $status -eq 'Cancelling'
+    $canApply = $supported -and -not [bool](Get-AesProperty $State 'RestartRequired') -and
+        $status -in @('Original', 'OriginalWithBackup', 'Cancelled', 'NoPendingOperation', 'NoTrustedOriginalBackup', 'BackupSkipped', 'ExternalDrift', 'BackupCorrupt', 'MissingOriginalBackup')
+
+    $warning = ''
+    if (-not $backupValid) {
+        if ($native) {
+            $warning = '当前尚无有效原始备份。程序会先备份原生字体；如果无法创建可信备份，将跳过原始字体备份继续替换，届时可能无法通过本程序恢复到 Windows 原始字体。'
+        }
+        elseif ($canApply) {
+            $warning = '当前系统 Emoji 字体已被修改或无法确认原始状态，将跳过原始字体备份。继续后可能无法通过本程序恢复到 Windows 原始字体。'
+        }
+        else {
+            $warning = '没有有效的 Windows 原始字体备份，无法通过本程序恢复原生字体。'
+        }
+    }
+    elseif ($canApply -and -not $native -and $status -notin @('Cancelled', 'NoPendingOperation')) {
+        $warning = '当前系统 Emoji 字体存在外部改动。继续将替换当前字体，保留已有的有效 Windows 原始备份。'
+    }
+    return @{
+        CanApply = $canApply
+        CanRestore = ($supported -and $backupValid -and $status -eq 'Installed')
+        CanCancel = ($supported -and ($pending -or $retryCancel))
+        Pending = $pending
+        Finalizing = $finalizing
+        RetryCancel = $retryCancel
+        UsePinnedApple = ([bool]$Cli -or -not $native)
+        NeedsConfirmation = ($canApply -and (-not $backupValid -or (-not $Cli -and $warning.Length -gt 0)))
+        Warning = $warning
+    }
+}
+
+function Test-AesRunId {
+    param([string]$Value)
+    return ($Value -match '\A[0-9a-fA-F]{32}\z')
+}
+
+function Get-AesReceiptPipeName {
+    param([string]$ReceiptId)
+    if (-not (Test-AesRunId $ReceiptId)) { throw '管理员回执通道编号无效。' }
+    return 'AppleEmojiSwitcher-Receipt-' + $ReceiptId.ToLowerInvariant()
+}
+
+function New-AesReceiptServer {
+    param([string]$ReceiptId)
+
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try { $caller = $identity.User } finally { $identity.Dispose() }
+    $administrators = [Security.Principal.SecurityIdentifier]::new([Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+    $security = [IO.Pipes.PipeSecurity]::new()
+    $security.SetAccessRuleProtection($true, $false)
+    $security.AddAccessRule([IO.Pipes.PipeAccessRule]::new($caller, [IO.Pipes.PipeAccessRights]::FullControl, 'Allow'))
+    $security.AddAccessRule([IO.Pipes.PipeAccessRule]::new($administrators, [IO.Pipes.PipeAccessRights]::WriteData, 'Allow'))
+    return [IO.Pipes.NamedPipeServerStream]::new((Get-AesReceiptPipeName $ReceiptId), 'In', 1, 'Byte', 'Asynchronous', 0, 0, $security)
+}
+
+function Get-AesReceiptPeerProcessId {
+    param([IO.Pipes.NamedPipeServerStream]$Pipe)
+
+    if ($null -eq ('AppleEmojiSwitcher.ReceiptPipe' -as [type])) {
+        Add-Type -Namespace AppleEmojiSwitcher -Name ReceiptPipe -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+public static extern bool GetNamedPipeClientProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out int processId);
+'@
+    }
+    $peer = 0
+    if (-not [AppleEmojiSwitcher.ReceiptPipe]::GetNamedPipeClientProcessId($Pipe.SafePipeHandle, [ref]$peer)) {
+        throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+    }
+    return $peer
+}
+
+function Start-AesRunAsProcess {
+    param([Diagnostics.ProcessStartInfo]$Info)
+    return [Diagnostics.Process]::Start($Info)
+}
+
+function Invoke-AesElevationReceipt {
+    param(
+        [Parameter(Mandatory = $true)][string]$ScriptPath,
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [Parameter(Mandatory = $true)][string]$Action,
+        [Parameter(Mandatory = $true)][string]$RunId
+    )
+
+    if (-not (Test-AesRunId $RunId)) { throw '操作请求编号无效。' }
+    $receiptId = [guid]::NewGuid().ToString('N')
+    $commandLine = @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath) +
+        $Arguments + @('-RunId', $RunId, '-ReceiptId', $receiptId)
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = Get-AesPowerShellPath
+    $info.Arguments = (($commandLine | ForEach-Object { ConvertTo-AesCommandLineArgument $_ }) -join ' ')
+    $info.WorkingDirectory = Split-Path -Parent $ScriptPath
+    $info.UseShellExecute = $true
+    $info.Verb = 'runas'
+    $info.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+
+    $server = New-AesReceiptServer $receiptId
+    $process = $null
+    try {
+        $connection = $server.BeginWaitForConnection($null, $null)
+        try { $process = Start-AesRunAsProcess $info }
+        catch [ComponentModel.Win32Exception] {
+            if ($_.Exception.GetBaseException().NativeErrorCode -eq 1223) {
+                return @{ ExitCode = 1223; Status = 'cancelled'; Message = '已取消管理员授权，未修改系统字体。'; State = $null; PendingReboot = $false }
+            }
+            throw
+        }
+        if ($null -eq $process) { throw '管理员进程未启动。' }
+        while (-not $connection.AsyncWaitHandle.WaitOne(100)) {
+            if ($process.HasExited) { throw '管理员进程未返回本次操作的回执。' }
+        }
+        $server.EndWaitForConnection($connection)
+        if ((Get-AesReceiptPeerProcessId $server) -ne $process.Id) { throw '管理员回执来自其他进程。' }
+
+        $reader = [IO.StreamReader]::new($server, [Text.UTF8Encoding]::new($false, $true), $false, 4096, $true)
+        try { $line = $reader.ReadLine() } finally { $reader.Dispose() }
+        if ([string]::IsNullOrWhiteSpace($line)) { throw '管理员进程未返回本次操作的回执。' }
+        $process.WaitForExit()
+        $receipt = ConvertFrom-Json -InputObject $line -ErrorAction Stop
+        $outcome = Get-AesProperty $receipt 'outcome'
+        if ((Get-AesProperty $receipt 'runId') -ne $RunId -or (Get-AesProperty $receipt 'action') -ne $Action -or
+            (Get-AesProperty $outcome 'ExitCode') -ne $process.ExitCode) {
+            throw '管理员回执与本次请求不一致。'
+        }
+        return $outcome
+    }
+    finally {
+        $server.Dispose()
+        if ($null -ne $process) { $process.Dispose() }
+    }
+}
+
+function Invoke-AesReceiptWorker {
+    param(
+        [Parameter(Mandatory = $true)][string]$Action,
+        [Parameter(Mandatory = $true)][string]$RunId,
+        [Parameter(Mandatory = $true)][string]$ReceiptId,
+        [Parameter(Mandatory = $true)][scriptblock]$Mutation
+    )
+
+    if (-not (Test-AesRunId $RunId)) { throw '操作请求编号无效。' }
+    # Identification prevents the server from performing operations with the administrator token.
+    $rights = [IO.Pipes.PipeAccessRights]::WriteData -bor [IO.Pipes.PipeAccessRights]::Synchronize
+    $client = [IO.Pipes.NamedPipeClientStream]::new('.', (Get-AesReceiptPipeName $ReceiptId), $rights, 'None', 'Identification', 'None')
+    try {
+        $client.Connect(5000)
+        try { $outcome = & $Mutation }
+        catch {
+            $outcome = @{ ExitCode = 1; Status = 'failed'; State = $null; PendingReboot = $false; Message = '管理员操作失败，请查看日志中的原因。'; Detail = $_.Exception.Message }
+        }
+        $json = ConvertTo-Json -InputObject @{ runId = $RunId; action = $Action; outcome = $outcome } -Compress -Depth 10
+        $writer = [IO.StreamWriter]::new($client, [Text.UTF8Encoding]::new($false), 4096, $true)
+        try { $writer.WriteLine($json) } finally { $writer.Dispose() }
+        return [int]$outcome.ExitCode
+    }
+    finally { $client.Dispose() }
+}
+
 function Invoke-AesProgress {
     param(
         [scriptblock]$Progress,
@@ -417,21 +594,17 @@ function Expand-AesZipArchive {
 }
 
 function Write-AesJsonAtomic {
-    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)]$Value)
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)]$Value, [switch]$NewFile)
     $parent = Split-Path -Parent $Path
     if (-not [string]::IsNullOrWhiteSpace($parent)) { [IO.Directory]::CreateDirectory($parent) | Out-Null }
     $temporary = "$Path.tmp.$([Guid]::NewGuid().ToString('N'))"
-    $backup = "$Path.backup.$([Guid]::NewGuid().ToString('N'))"
     $encoding = New-Object System.Text.UTF8Encoding($false)
     try {
         [IO.File]::WriteAllText($temporary, (ConvertTo-Json -InputObject $Value -Depth 12), $encoding)
-        if (Test-Path -LiteralPath $Path -PathType Leaf) { [IO.File]::Replace($temporary, $Path, $backup) } else { [IO.File]::Move($temporary, $Path) }
+        if (-not $NewFile -and [IO.File]::Exists($Path)) { [IO.File]::Replace($temporary, $Path, [NullString]::Value) }
+        else { [IO.File]::Move($temporary, $Path) }
     }
-    catch {
-        if (Test-Path -LiteralPath $temporary -PathType Leaf) { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
-        if (Test-Path -LiteralPath $backup -PathType Leaf) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }
-        throw
-    }
+    finally { [IO.File]::Delete($temporary) }
 }
 
 function Read-AesJson {

@@ -1,0 +1,26 @@
+# Emoji 18.0 fully-qualified additions
+# Source: picker/sources/emoji-test-18.0.0.txt (picker/data/sources.json)
+# SHA-256: 8f3735cda1f92a779d78af67cf86066bb1f07143dc22f2ac29394d9bc57ab21a
+# https://www.unicode.org/Public/18.0.0/emoji/emoji-test.txt
+# © 2026 Unicode®, Inc. https://www.unicode.org/terms_of_use.html
+# Select fully-qualified E18.0 rows in source order. Write code points, a tab, and the name after E18.0.
+
+1FAEB	cracking face
+1FAF9	leftwards thumb sign
+1FAF9 1F3FB	leftwards thumb sign: light skin tone
+1FAF9 1F3FC	leftwards thumb sign: medium-light skin tone
+1FAF9 1F3FD	leftwards thumb sign: medium skin tone
+1FAF9 1F3FE	leftwards thumb sign: medium-dark skin tone
+1FAF9 1F3FF	leftwards thumb sign: dark skin tone
+1FAFA	rightwards thumb sign
+1FAFA 1F3FB	rightwards thumb sign: light skin tone
+1FAFA 1F3FC	rightwards thumb sign: medium-light skin tone
+1FAFA 1F3FD	rightwards thumb sign: medium skin tone
+1FAFA 1F3FE	rightwards thumb sign: medium-dark skin tone
+1FAFA 1F3FF	rightwards thumb sign: dark skin tone
+1FACC	monarch butterfly
+1FADD	pickle
+1F6D9	lighthouse
+1FA8B	meteor
+1FA8C	eraser
+1FA8D	net with handle

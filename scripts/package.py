@@ -64,11 +64,11 @@ def package_members(root: Path, variant: str, resource_cache: Path | None = None
         members['fonts.lock.json'] = (json.dumps({'version': lock['version'], 'font': lock['font']},
                                                 ensure_ascii=False, indent=2) + '\n').encode('utf-8')
         return members
-    names = ['AppleEmojiSwitcher.ps1', 'AppleEmojiSwitcher.Cli.ps1', 'aes.cmd', '启动.vbs',
+    names = ['AppleEmojiSwitcher.exe', 'AppleEmojiSwitcher.ps1', 'AppleEmojiSwitcher.Cli.ps1', 'aes.cmd', '启动.vbs',
              'panel.cmd', 'AppleEmojiSwitcher.Panel.ps1',
              '应用显示验收.html', 'fonts.lock.json', 'VERSION', 'README.md', 'VALIDATION.md',
              'SOURCES.md', 'THIRD_PARTY.md', 'CHANGELOG.md',
-             'docs/images/windows-vs-apple.png', 'docs/images/panel-1.4.0.png']
+             'docs/images/windows-vs-apple.png', 'docs/images/panel-2.0.0.png', 'docs/images/main-2.0.0.png']
     suffixes = {'.py', '.ps1', '.psm1', '.cs', '.md', '.json', '.txt', '.html', '.png'}
     for folder in ('builder', 'lib'):
         names.extend(path.relative_to(root).as_posix() for path in (root / folder).rglob('*')
@@ -89,7 +89,7 @@ def source_members(root: Path) -> dict[str, bytes]:
              '应用显示验收.html', 'fonts.lock.json', 'VERSION', 'README.md', 'VALIDATION.md',
              'SOURCES.md', 'THIRD_PARTY.md', 'CHANGELOG.md', '.gitattributes', '.gitignore']
     suffixes = {'.py', '.ps1', '.psm1', '.cs', '.c', '.cpp', '.h', '.cmd', '.md', '.json',
-                '.tsv', '.txt', '.html', '.manifest', '.png', '.ico', '.nsi', '.nsh'}
+                '.tsv', '.txt', '.html', '.manifest', '.png', '.ico', '.nsi', '.nsh', '.xaml'}
     excluded = {'__pycache__', '.build', '.analysis'}
     for folder in ('builder', 'lib', 'native', 'tests', 'scripts', 'docs', 'picker'):
         names.extend(path.relative_to(root).as_posix() for path in (root / folder).rglob('*')
@@ -256,6 +256,8 @@ def main() -> None:
     variants = ('gui', 'cli', 'panel', 'source', 'exe') if args.variant == 'all' else (args.variant,)
     if set(variants).intersection({'gui', 'panel', 'offline', 'exe'}):
         subprocess.run([sys.executable, str(root / 'scripts/build-picker.py')], check=True, cwd=root)
+    if set(variants).intersection({'gui', 'offline'}):
+        subprocess.run([sys.executable, str(root / 'scripts/build-desktop.py')], check=True, cwd=root)
     for variant in variants:
         result = (standalone(root, output, version) if variant == 'exe' else
                   build(root, output, version, variant,

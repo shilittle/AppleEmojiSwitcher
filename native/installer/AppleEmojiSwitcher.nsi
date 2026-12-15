@@ -51,10 +51,9 @@ VIAddVersionKey /LANG=2052 "OriginalFilename" "AppleEmojiSwitcher-Offline-Setup-
 
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "Apple Emoji Switcher"
-!define MUI_WELCOMEPAGE_TEXT "此安装包已内嵌 Apple Emoji 字体及固定构建资源，安装时无需联网下载。$\r$\n$\r$\n安装只写入应用文件，不会修改系统字体、启动项或重启设置。安装完成后，请在应用中点击“一键替换”，并按提示完成字体应用。"
+!define MUI_WELCOMEPAGE_TEXT "离线安装字体切换器和增强表情面板。$\r$\n$\r$\n安装后可直接预览两种表情风格，也可以在增强面板中搜索和输入表情。$\r$\n$\r$\n安装将保留当前系统字体和登录启动设置。"
 !define MUI_DIRECTORYPAGE_TEXT_TOP "选择当前用户的安装位置。安装器只写入此目录和当前用户的快捷方式。"
-!define MUI_FINISHPAGE_RUN "$SYSDIR\wscript.exe"
-!define MUI_FINISHPAGE_RUN_PARAMETERS "$\"$INSTDIR\启动.vbs$\""
+!define MUI_FINISHPAGE_RUN "$INSTDIR\AppleEmojiSwitcher.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "运行 Apple Emoji Switcher"
 
 !insertmacro MUI_PAGE_WELCOME
@@ -359,8 +358,8 @@ createFolder:
   FileWriteUTF16LE $1 "AppleEmojiSwitcherOffline$\r$\n"
   FileWriteUTF16LE $1 "path=$INSTDIR$\r$\n"
   FileClose $1
-  CreateShortcut "$0\Apple Emoji Switcher.lnk" "$SYSDIR\wscript.exe" '"$INSTDIR\启动.vbs"' "$INSTDIR\bin\PanelController.exe" 0 SW_SHOWNORMAL "启动字体切换器"
-  CreateShortcut "$0\表情面板.lnk" "$SYSDIR\wscript.exe" '"$INSTDIR\表情面板.vbs"' "$INSTDIR\bin\PanelController.exe" 0 SW_SHOWNORMAL "打开表情面板"
+  CreateShortcut "$0\Apple Emoji Switcher.lnk" "$INSTDIR\AppleEmojiSwitcher.exe" "" "$INSTDIR\AppleEmojiSwitcher.exe" 0 SW_SHOWNORMAL "启动字体切换器"
+  CreateShortcut "$0\表情面板.lnk" "$INSTDIR\bin\PanelController.exe" "show" "$INSTDIR\bin\PanelController.exe" 0 SW_SHOWNORMAL "打开表情面板"
   Goto desktop
 skipStartMenu:
   DetailPrint "无法验证开始菜单快捷方式归属；保留现有文件。"
@@ -383,7 +382,7 @@ desktop:
   StrCmp $2 "AppleEmojiSwitcherOffline" 0 skipDesktop
   StrCmp $3 "path=$INSTDIR" 0 skipDesktop
 createDesktop:
-  CreateShortcut "$DESKTOP\Apple Emoji Switcher（离线版）.lnk" "$SYSDIR\wscript.exe" '"$INSTDIR\启动.vbs"' "$INSTDIR\bin\PanelController.exe" 0 SW_SHOWNORMAL "启动字体切换器"
+  CreateShortcut "$DESKTOP\Apple Emoji Switcher（离线版）.lnk" "$INSTDIR\AppleEmojiSwitcher.exe" "" "$INSTDIR\AppleEmojiSwitcher.exe" 0 SW_SHOWNORMAL "启动字体切换器"
   ClearErrors
   FileOpen $1 "$INSTDIR\desktop-shortcut.owner" w
   IfErrors done
@@ -409,6 +408,7 @@ Section "安装（当前用户）" SEC_MAIN
   SetRegView 64
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AppleEmojiSwitcherOffline" "DisplayName" "Apple Emoji Switcher（离线安装包）"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AppleEmojiSwitcherOffline" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AppleEmojiSwitcherOffline" "DisplayIcon" "$INSTDIR\AppleEmojiSwitcher.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AppleEmojiSwitcherOffline" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AppleEmojiSwitcherOffline" "UninstallString" "$\"$INSTDIR\uninstall.exe$\""
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AppleEmojiSwitcherOffline" "NoModify" 1

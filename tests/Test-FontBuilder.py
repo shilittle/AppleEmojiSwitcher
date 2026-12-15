@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -281,6 +282,75 @@ class FontBuilderFixtures(unittest.TestCase):
         self.assertEqual(rendering["mismatched"], 1)
         self.assertEqual(rendering["unrendered"], 1)
         self.assertEqual(rendering["status"], "warning")
+
+    def test_emoji18_subset_matches_pinned_picker_source(self):
+        manifest = PACKAGE_ROOT / "picker" / "data" / "sources.json"
+        source = json.loads(manifest.read_text(encoding="utf-8"))["unicode"]
+        path = manifest.parent / source["file"]
+        self.assertEqual(sha256(path), source["sha256"])
+        pattern = re.compile(r"^([0-9A-F ]+); fully-qualified\s+# \S+ E18\.0 (.+)$", re.MULTILINE)
+        expected = [(codepoints.strip(), name) for codepoints, name in pattern.findall(path.read_text(encoding="utf-8"))]
+        entries = build_font.emoji18_entries()
+        self.assertEqual(len(entries), 19)
+        self.assertEqual([(entry.key, entry.name) for entry in entries], expected)
+
+    def test_emoji18_report_records_source_shape_and_visible_gid(self):
+        entries = build_font.emoji18_entries()[:3]
+        apple, windows, candidate = mock.Mock(), mock.Mock(), mock.Mock()
+        supported = (True, "emoji")
+        missing = (False, None)
+        apple.support.side_effect = (supported, missing, missing)
+        windows.support.side_effect = (missing, supported, missing)
+        candidate.support.side_effect = (supported, supported, missing)
+        candidate.tt.getGlyphID.return_value = 12
+        summary = build_font.make_emoji18_summary(entries, apple, windows)
+        matched, wrong_gid, absent = summary["entries"]
+        self.assertTrue(matched["sourceApple"]["supported"])
+        self.assertTrue(wrong_gid["sourceWindows"]["supported"])
+        self.assertIsNone(absent["windowsRendering"]["canDisplay"])
+
+        rendered = {entries[0].points: {32: {"visibleGlyphIndices": [12]}},
+                    entries[1].points: {32: {"visibleGlyphIndices": [13], "glyphIndices": [12, 13]}}}
+        build_font.update_emoji18_render(summary, entries, candidate, rendered, 32)
+        self.assertTrue(matched["windowsRendering"]["canDisplay"])
+        self.assertEqual(wrong_gid["candidateShape"]["glyphId"], 12)
+        self.assertFalse(wrong_gid["windowsRendering"]["canDisplay"])
+        self.assertEqual(wrong_gid["windowsRendering"]["status"], "mismatched")
+        self.assertEqual(absent["candidateShape"]["status"], "missing")
+        self.assertEqual(absent["windowsRendering"]["status"], "missing")
+        self.assertFalse(absent["windowsRendering"]["canDisplay"])
+
+    def test_donor_checks_each_strike_and_rejects_split_or_replacement(self):
+        entry = Entry((0x2695, 0xFE0F))
+        images = {32: {"visibleGlyphIndices": [12]}, 64: {"visibleGlyphIndices": [12]}}
+        build_font.check_donor_glyphs(entry, images, 12)
+        for observed in ([12, 50], [50]):
+            with self.subTest(observed=observed):
+                images[64]["visibleGlyphIndices"] = observed
+                with self.assertRaisesRegex(ValueError, "2695 FE0F / 64px"):
+                    build_font.check_donor_glyphs(entry, images, 12)
+
+    def test_metrics_only_matches_png_and_counts_zero_advance_mark(self):
+        renderer = PACKAGE_ROOT / "bin" / "EmojiRender.exe"
+        if not renderer.is_file():
+            self.skipTest("Build EmojiRender.exe to run the DirectWrite regression")
+        path = self.root / "combining-mark.ttf"
+        glyphs = [".notdef", "heart", "acutecomb"]
+        font = _base_font(glyphs, {0x2764: "heart", 0x0301: "acutecomb"},
+                          outlines={"heart": _box_glyph(), "acutecomb": _box_glyph()})
+        font["hmtx"].metrics["acutecomb"] = (0, 100)
+        font.save(path)
+        entry = Entry((0x2764, 0x0301))
+        sizes = [16, 32, 64]
+        with_png = build_font.run_renderer(renderer, path, [entry], self.root / "png", sizes)
+        metrics_dir = self.root / "metrics"
+        with_metrics = build_font.run_renderer(renderer, path, [entry], metrics_dir, sizes, metrics_only=True)
+        for size in sizes:
+            image = with_png[entry.points][size]
+            self.assertTrue(Path(image.pop("path")).is_file())
+            self.assertEqual(image, with_metrics[entry.points][size])
+            self.assertEqual(image["visibleGlyphIndices"], [1, 2])
+        self.assertFalse((metrics_dir / "images").exists())
 
     def test_builder_version_is_read_from_validated_repo_file(self):
         """Reports and generated font names follow VERSION instead of stale code."""

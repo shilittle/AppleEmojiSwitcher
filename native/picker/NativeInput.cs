@@ -32,6 +32,7 @@ namespace AesPicker
         private readonly LowLevelKeyboardProc _callback;
         private IntPtr _hook = IntPtr.Zero;
         private int _suppressedOemMask;
+        internal int EnabledMask = 3;
 
         public KeyboardInterceptor()
         {
@@ -62,40 +63,41 @@ namespace AesPicker
                     if (message == WmKeyDown || message == WmSysKeyDown) NativeInput.ReportPhysicalWindowsKey(data.VirtualKey, true);
                     else if (message == WmKeyUp || message == WmSysKeyUp) NativeInput.ReportPhysicalWindowsKey(data.VirtualKey, false);
                 }
-                if (message == WmKeyDown || message == WmSysKeyDown)
+                int mask = OemMask(data.VirtualKey);
+                if (!injected && mask != 0)
                 {
-                    int oemMask = OemMask(data.VirtualKey);
-                    if (!injected && oemMask != 0 && NativeInput.AreWindowsKeysDown() && !HasOtherModifiers())
+                    bool down = message == WmKeyDown || message == WmSysKeyDown;
+                    bool eligible = down && (EnabledMask & mask) != 0 && NativeInput.AreWindowsKeysDown() && !HasOtherModifiers();
+                    var decision = HandleShortcut(ref _suppressedOemMask, mask, down, eligible);
+                    if (decision == Shortcut.Show)
                     {
-                        bool firstPress = _suppressedOemMask == 0;
-                        _suppressedOemMask |= oemMask; // Repeated OEM keydowns are consumed but do not show another panel.
-                        if (firstPress)
-                        {
-                            // Do not consume physical Win key-up.  A marker-tagged unused VK is the conventional
-                            // menu mask after consuming a Win chord; if it fails we still leave the physical key alone.
-                            LastStartMenuMaskSucceeded = NativeInput.TrySendStartMenuMask();
-                            // Capture before the panel takes activation. The event receiver posts work to its UI loop.
-                            IntPtr target = NativeInput.CaptureForegroundWindow();
-                            EventHandler<HotkeyPressedEventArgs> handler = HotkeyPressed;
-                            if (handler != null) handler(this, new HotkeyPressedEventArgs(target));
-                        }
-                        return new IntPtr(1);
+                        LastStartMenuMaskSucceeded = NativeInput.TrySendStartMenuMask();
+                        var handler = HotkeyPressed;
+                        if (handler != null) handler(this, new HotkeyPressedEventArgs(NativeInput.CaptureForegroundWindow()));
                     }
-                }
-                else if (message == WmKeyUp || message == WmSysKeyUp)
-                {
-                    int oemMask = OemMask(data.VirtualKey);
-                    if (!injected && oemMask != 0 && (_suppressedOemMask & oemMask) != 0)
-                    {
-                        _suppressedOemMask &= ~oemMask;
-                        return new IntPtr(1);
-                    }
+                    if (decision != Shortcut.Pass) return new IntPtr(1);
                 }
             }
             return PickerNativeMethods.CallNextHookEx(_hook, code, wParam, lParam);
         }
 
-        private static int OemMask(uint virtualKey)
+        internal enum Shortcut { Pass, Suppress, Show }
+
+        internal static Shortcut HandleShortcut(ref int held, int key, bool down, bool eligible)
+        {
+            // The punctuation key can continue repeating after Win has been released.
+            if ((held & key) != 0)
+            {
+                if (!down) held &= ~key;
+                return Shortcut.Suppress;
+            }
+            if (!eligible || !down) return Shortcut.Pass;
+            bool first = held == 0;
+            held |= key;
+            return first ? Shortcut.Show : Shortcut.Suppress;
+        }
+
+        internal static int OemMask(uint virtualKey)
         {
             if (virtualKey == VkOemPeriod) return 1;
             if (virtualKey == VkOemSemicolon) return 2;
@@ -303,11 +305,6 @@ namespace AesPicker
             return true;
         }
 
-        internal static void SetCueBanner(IntPtr textBox, string value)
-        {
-            if (textBox != IntPtr.Zero) PickerNativeMethods.SendMessage(textBox, 0x1501, new IntPtr(1), value ?? String.Empty);
-        }
-
         private static bool SendUnicodeUnits(ushort[] units, out uint sent, out int total)
         {
             Input[] inputs = new Input[units.Length * 2];
@@ -457,8 +454,6 @@ namespace AesPicker
         internal static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
         [DllImport("user32.dll", SetLastError = true)]
         internal static extern uint SendInput(uint count, [In, Out] Input[] inputs, int size);
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        internal static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, string lParam);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
         internal static extern IntPtr GetModuleHandle(string moduleName);
     }

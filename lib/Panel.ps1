@@ -32,7 +32,7 @@ function Get-AesPanelPortableControllerPath {
 function Resolve-AesPanelControllerPath {
     param(
         [string]$PackageRoot,
-        [Parameter(Mandatory = $true)][ValidateSet('enable', 'disable', 'status', 'uninstall')][string]$Command
+        [Parameter(Mandatory = $true)][ValidateSet('show', 'run', 'start', 'stop', 'startup-on', 'startup-off', 'upgrade', 'enable', 'disable', 'status', 'uninstall')][string]$Command
     )
 
     $portable = $null
@@ -41,17 +41,10 @@ function Resolve-AesPanelControllerPath {
     }
     $installed = Get-AesPanelInstalledControllerPath
 
-    # An upgrade must use the controller shipped with the package when it is
-    # present.  Lifecycle/status operations prefer the installed copy so that
-    # disabling or uninstalling remains possible after the ZIP is removed.
-    if ($Command -eq 'enable') {
-        if ($null -ne $portable -and (Test-Path -LiteralPath $portable -PathType Leaf)) { return $portable }
-        if (Test-Path -LiteralPath $installed -PathType Leaf) { return $installed }
-    }
-    else {
-        if (Test-Path -LiteralPath $installed -PathType Leaf) { return $installed }
-        if ($null -ne $portable -and (Test-Path -LiteralPath $portable -PathType Leaf)) { return $portable }
-    }
+    # The packaged controller understands the current protocol and can inspect
+    # an older installation. It selects the actual executable for each launch.
+    if ($null -ne $portable -and (Test-Path -LiteralPath $portable -PathType Leaf)) { return $portable }
+    if (Test-Path -LiteralPath $installed -PathType Leaf) { return $installed }
     return $null
 }
 
@@ -78,6 +71,9 @@ function New-AesPanelResult {
         [bool]$Installed = $false,
         [bool]$Enabled = $false,
         [bool]$Running = $false,
+        [bool]$Ready = $false,
+        [string]$InstalledVersion = '',
+        [string]$RunningVersion = '',
         [bool]$StartupRegistered = $false,
         [int]$InjectedCount = 0,
         [string]$FailureReason = '',
@@ -94,6 +90,9 @@ function New-AesPanelResult {
         Installed        = $Installed
         Enabled          = $Enabled
         Running          = $Running
+        Ready            = $Ready
+        InstalledVersion = $InstalledVersion
+        RunningVersion   = $RunningVersion
         StartupRegistered = $StartupRegistered
         InjectedCount    = $InjectedCount
         FailureReason    = $FailureReason
@@ -148,6 +147,9 @@ function ConvertFrom-AesPanelJson {
         -Installed ([bool](Get-AesPanelMember $payload 'installed' $false)) `
         -Enabled ([bool](Get-AesPanelMember $payload 'enabled' $false)) `
         -Running ([bool](Get-AesPanelMember $payload 'running' $false)) `
+        -Ready ([bool](Get-AesPanelMember $payload 'ready' $false)) `
+        -InstalledVersion ([string](Get-AesPanelMember $payload 'installedVersion' '')) `
+        -RunningVersion ([string](Get-AesPanelMember $payload 'runningVersion' '')) `
         -StartupRegistered ([bool](Get-AesPanelMember $payload 'startupRegistered' $false)) `
         -InjectedCount ([int](Get-AesPanelMember $payload 'injectedCount' 0)) `
         -FailureReason $failure `
@@ -158,7 +160,7 @@ function ConvertFrom-AesPanelJson {
 
 function Invoke-AesPanelController {
     param(
-        [Parameter(Mandatory = $true)][ValidateSet('enable', 'disable', 'status', 'uninstall')][string]$Command,
+        [Parameter(Mandatory = $true)][ValidateSet('show', 'run', 'start', 'stop', 'startup-on', 'startup-off', 'upgrade', 'enable', 'disable', 'status', 'uninstall')][string]$Command,
         [string]$PackageRoot
     )
 
@@ -212,7 +214,7 @@ function Invoke-AesPanelController {
 
 function Start-AesPanelControllerProcess {
     param(
-        [Parameter(Mandatory = $true)][ValidateSet('enable', 'disable', 'status', 'uninstall')][string]$Command,
+        [Parameter(Mandatory = $true)][ValidateSet('show', 'run', 'start', 'stop', 'startup-on', 'startup-off', 'upgrade', 'enable', 'disable', 'status', 'uninstall')][string]$Command,
         [string]$PackageRoot,
         [Parameter(Mandatory = $true)][string]$OutputPath,
         [Parameter(Mandatory = $true)][string]$ErrorPath
@@ -236,7 +238,7 @@ function Format-AesPanelResultMessage {
     param([Parameter(Mandatory = $true)]$Result)
     $lines = New-Object System.Collections.Generic.List[string]
     $message = [string](Get-AesPanelMember $Result 'Message' '')
-    if (-not [string]::IsNullOrWhiteSpace($message)) { $lines.Add($message) }
+    if (-not [string]::IsNullOrWhiteSpace($message)) { $lines.Add($message.Replace('；仍需完成人工验收。', '。')) }
     $state = [string](Get-AesPanelMember $Result 'State' '')
     if (-not [string]::IsNullOrWhiteSpace($state)) { $lines.Add('面板状态：' + $state) }
     $installed = [bool](Get-AesPanelMember $Result 'Installed' $false)
@@ -246,13 +248,15 @@ function Format-AesPanelResultMessage {
     if ($installed -or $enabled -or $running) {
         $installedLabel = if ($installed) { '已安装' } else { '未安装' }
         $runningLabel = if ($running) { '运行中' } else { '未运行' }
+        $installedVersion = [string](Get-AesPanelMember $Result 'InstalledVersion' '')
+        $runningVersion = [string](Get-AesPanelMember $Result 'RunningVersion' '')
+        if ($installedVersion) { $installedLabel += ' ' + $installedVersion }
+        if ($runningVersion) { $runningLabel += ' ' + $runningVersion }
         $startupLabel = if ($startup) { '已启用' } else { '未启用' }
         $lines.Add(('增强面板：{0}；当前会话：{1}；登录启动：{2}' -f $installedLabel, $runningLabel, $startupLabel))
     }
     $injected = [int](Get-AesPanelMember $Result 'InjectedCount' 0)
     if ($injected -gt 0) { $lines.Add('当前注入宿主数：' + $injected) }
-    $manual = [string](Get-AesPanelMember $Result 'ManualAcceptance' 'pending')
-    if ($manual -eq 'pending') { $lines.Add('不同应用的输入和显示仍需手工验收。') }
     $failure = [string](Get-AesPanelMember $Result 'FailureReason' '')
     if (-not [string]::IsNullOrWhiteSpace($failure)) { $lines.Add('失败原因：' + $failure) }
     if ($lines.Count -eq 0) { $lines.Add('面板控制器未提供状态信息。') }

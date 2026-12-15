@@ -1,6 +1,6 @@
 # 固定来源
 
-发布包使用 `fonts.lock.json` 固定版本、下载地址、文件大小和 SHA-256。工具不会自动跟随上游新版本。
+完整应用的字体、运行时和构建数据以 `fonts.lock.json` 固定版本、下载地址、文件大小和 SHA-256。轻量包按需取得这些资源，离线 ZIP 与安装 EXE 包含同一份经锁文件校验的资源。
 
 ## 字体
 
@@ -9,7 +9,7 @@
 - 版本标签：`macos-26-20260722-484daf4e`
 - SHA-256：`18e48f1785564fbf511241e0963b265057bfe742036d8543406c6ce07e48ec0b`
 
-本工具以该字体为底稿，并根据本机 Segoe UI Emoji 的可用项目补齐少量内容；没有直接运行上游安装脚本。
+完整字体以该文件为底稿，从本机可信的 Segoe UI Emoji 补齐可用字形。CLI 与桌面版的原版模式直接使用锁定的 Apple TTF。字体与图案的权利归属见 [第三方组件与权利](THIRD_PARTY.md)。
 
 ## 运行时与数据
 
@@ -27,10 +27,10 @@
 - [OpenType cmap](https://learn.microsoft.com/en-us/typography/opentype/spec/cmap)
 - [OpenType CBDT/CBLC](https://learn.microsoft.com/en-us/typography/opentype/spec/cbdt)
 
-## v1.3.0 离线面板数据
+## Emoji 18.0 面板与覆盖数据
 
 - [Unicode Emoji 18.0 完整序列](https://www.unicode.org/Public/18.0.0/emoji/emoji-test.txt)：3,963 个 fully-qualified 序列。
 - [CLDR 49.0.0-ALPHA2](https://github.com/unicode-org/cldr-json/releases/tag/49.0.0-ALPHA2)：固定预发布快照，仅用于中文、英文名称和检索词。
-- [Google Noto Emoji 固定提交](https://github.com/googlefonts/noto-emoji/tree/06121655d0e82f9cae6e7ba6feed4fa6fdbfc2a4)：为 Apple 字体缺少的候选提供预览图。
+- [Google Noto Emoji 固定提交](https://github.com/googlefonts/noto-emoji/tree/06121655d0e82f9cae6e7ba6feed4fa6fdbfc2a4)：Windows Compatible 字体为 Apple 字体缺少的候选提供预览图。
 
-字体安装与构建下载项以 `fonts.lock.json` 为准；面板目录的版本、来源与哈希以 `picker/data/sources.json` 为准，预览图片以 `picker/data/preview-report.json` 为准。README 对比图另见 `docs/images/windows-vs-apple.json`。
+面板目录的版本、来源与哈希见 `picker/data/sources.json`，图像来源和校验值见 `picker/data/preview-report.json`。`builder/emoji18-new.txt` 从同一 Unicode 快照提取 19 个 Emoji 18.0 新增完整序列，供覆盖报告记录成形和实绘结果。主程序内置实绘示例与 README 的八组字体对比采用同一组字符，来源见 [对比图元数据](docs/images/windows-vs-apple.json)。

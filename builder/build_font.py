@@ -49,6 +49,7 @@ VERSION = read_repo_version()
 COMPATIBILITY_POLICY = "warn-on-local-display-differences-v1"
 APPLE_HASH = "18e48f1785564fbf511241e0963b265057bfe742036d8543406c6ce07e48ec0b"
 EMOJI17_AGE = "17.0"
+EMOJI18_AGE = "18.0"
 EMOJI17_SAMPLE_KEYS = (
     "1FAEA",                              # distorted face
     "1FAEF",                              # fight cloud
@@ -167,6 +168,54 @@ def update_emoji17_render(summary, render_entries, mismatches):
     }
 
 
+def emoji18_entries():
+    path = Path(__file__).with_name("emoji18-new.txt")
+    entries = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line and not line.startswith("#"):
+            codepoints, name = line.split("\t", 1)
+            entries.append(Entry(tuple(int(cp, 16) for cp in codepoints.split()), name,
+                                 "fully-qualified", EMOJI18_AGE))
+    return entries
+
+
+def source_shape(support):
+    supported, glyph = support
+    return {"supported": supported, "glyph": glyph if supported else None}
+
+
+def make_emoji18_summary(entries, apple, windows):
+    return {
+        "version": EMOJI18_AGE,
+        "expected": len(entries),
+        "entries": [
+            {"codepoints": entry.key, "text": entry.text, "name": entry.name,
+             "qualification": entry.qualification,
+             "sourceApple": source_shape(apple.support(entry)),
+             "sourceWindows": source_shape(windows.support(entry)),
+             "candidateShape": {"status": "not-run", "glyph": None, "glyphId": None},
+             "windowsRendering": {"status": "not-run", "canDisplay": None,
+                                  "size": None, "visibleGlyphIds": []}}
+            for entry in entries
+        ],
+    }
+
+
+def update_emoji18_render(summary, entries, candidate, rendered, size):
+    for entry, item in zip(entries, summary["entries"], strict=True):
+        supported, glyph = candidate.support(entry)
+        if supported:
+            expected = candidate.tt.getGlyphID(glyph)
+            observed = rendered[entry.points][size]["visibleGlyphIndices"]
+            matched = observed == [expected]
+            item["candidateShape"] = {"status": "supported", "glyph": glyph, "glyphId": expected}
+            item["windowsRendering"] = {"status": "matched" if matched else "mismatched",
+                                        "canDisplay": matched, "size": size, "visibleGlyphIds": observed}
+        else:
+            item["candidateShape"]["status"] = "missing"
+            item["windowsRendering"].update(status="missing", canDisplay=False)
+
+
 def check_assets(apple: Path, unicode_dir: Path):
     lock_path = Path(__file__).resolve().parents[1] / "fonts.lock.json"
     lock = json.loads(lock_path.read_text(encoding="utf-8-sig"))
@@ -255,12 +304,14 @@ def prepend_sequence_rules(font, mapping):
         record.Feature.LookupCount = len(record.Feature.LookupListIndex)
 
 
-def run_renderer(renderer, font_path, entries, destination, sizes):
+def run_renderer(renderer, font_path, entries, destination, sizes, *, metrics_only=False):
     destination.mkdir(parents=True, exist_ok=True)
     requests = destination / "requests.tsv"
     requests.write_text("".join(f"e{i}\t{entry.key}\n" for i, entry in enumerate(entries)), encoding="utf-8")
     command = [str(renderer), "--font", str(font_path), "--requests", str(requests),
                "--out", str(destination), "--sizes", ",".join(map(str, sizes))]
+    if metrics_only:
+        command.append("--metrics-only")
     result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
                             timeout=max(180, len(entries) * len(sizes) * 3),
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -268,28 +319,42 @@ def run_renderer(renderer, font_path, entries, destination, sizes):
     if result.returncode != 0 or not manifest_path.is_file():
         raise ValueError("Windows 彩色渲染检查失败：" + (result.stderr or result.stdout)[-2500:])
     manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
-    if manifest.get("status") != "passed":
+    if manifest["status"] != "passed":
         raise ValueError("Windows 彩色渲染器未确认成功。")
+    match = manifest["fontmatch"]
+    if (manifest["fontMatched"] is not True or match["exact"] is not True or match["mode"] != "private"
+            or not Path(match["facePath"]).samefile(font_path)):
+        raise ValueError("Windows 彩色渲染器使用了非指定字体。")
     items = {item["id"]: item for item in manifest["items"]}
+    if len(manifest["items"]) != len(entries) or items.keys() != {f"e{i}" for i in range(len(entries))}:
+        raise ValueError("Windows 彩色渲染器返回的样本 ID 不完整。")
     mapped = {}
     for i, entry in enumerate(entries):
         item = items[f"e{i}"]
-        images = {int(image["size"]): image for image in item["images"]}
-        if set(images) != set(sizes):
+        if item["codepoints"] != " ".join(f"{cp:X}" for cp in entry.points):
+            raise ValueError(f"渲染码位与样本 ID 不符：{entry.key}")
+        images = {image["size"]: image for image in item["images"]}
+        if len(item["images"]) != len(sizes) or images.keys() != set(sizes):
             raise ValueError(f"渲染尺寸不完整：{entry.key}")
-        for size, image in images.items():
-            if image.get("fontMatched") is False or item.get("fontMatched") is False:
-                raise ValueError(f"渲染时使用了非指定字体：{entry.key}")
+        for image in images.values():
             if image["inkPixels"] <= 0:
                 raise ValueError(f"表情渲染为空：{entry.key}")
-            path = Path(image["path"])
-            if not path.is_absolute():
-                path = destination / path
-            if destination.resolve() not in path.resolve().parents:
-                raise ValueError("渲染结果路径越界。")
-            image["path"] = str(path.resolve())
+            if image["visibleGlyphCount"] != len(image["visibleGlyphIndices"]):
+                raise ValueError(f"可见字形数与 GID 不符：{entry.key}")
+            if not metrics_only:
+                path = (destination / image["path"]).resolve()
+                if destination.resolve() not in path.parents:
+                    raise ValueError("渲染结果路径越界。")
+                image["path"] = str(path)
         mapped[entry.points] = images
     return mapped
+
+
+def check_donor_glyphs(entry, images, expected):
+    for size, image in images.items():
+        observed = image["visibleGlyphIndices"]
+        if observed != [expected]:
+            raise ValueError(f"原生补齐项的可见 GID 不符：{entry.key} / {size:g}px，预期 [{expected}]，实绘 {observed}")
 
 
 def append_bitmaps(font, name, images):
@@ -463,6 +528,7 @@ def build(args):
         progress("audit", "校验固定字体与 Unicode 数据", 3)
         check_assets(apple_path, Path(args.unicode_dir))
         entries = unicode_entries(Path(args.unicode_dir))
+        emoji18 = emoji18_entries()
         apple, windows = FontAudit(apple_path), FontAudit(windows_path)
         if apple.tt["name"].getDebugName(1) != "Segoe UI Emoji":
             raise ValueError("不是预期的 Windows 适配字体。")
@@ -492,6 +558,7 @@ def build(args):
         report["counts"]["rgiTotal"] = len(rgi_entries)
         report["counts"]["rgiMissing"] = sum(not a_support[e.points][0] and not w_support[e.points][0] for e in rgi_entries)
         report["emoji17"] = make_emoji17_summary(entries, report["entries"])
+        report["emoji18"] = make_emoji18_summary(emoji18, apple, windows)
         report["notes"] = [
             "统计单位为完整 Unicode 字符串；包含不同呈现方式，不等于独立图案数。",
             "数字、井号、星号单独加 FE0F 的变体可能没有独立彩色图案；完整键帽组合另行检查。"
@@ -511,6 +578,9 @@ def build(args):
             raise ValueError("上游字体位图比例未通过检查。")
         progress("render", f"生成 {len(additions)} 个原生补齐项", 25)
         native_images = run_renderer(Path(args.renderer), windows_path, additions, output / "native", sizes) if additions else {}
+        for entry in additions:
+            expected = windows.tt.getGlyphID(w_support[entry.points][1])
+            check_donor_glyphs(entry, native_images[entry.points], expected)
         mapping = {}
         # Include existing Apple long sequences, so a Windows-only prefix cannot
         # consume them before the original Apple GSUB table has a chance to run.
@@ -589,7 +659,7 @@ def build(args):
         smoke_warnings = []
         for entry in samples:
             image = rendered[entry.points][32]
-            if image.get("visibleGlyphCount", image["glyphCount"]) != 1:
+            if image["visibleGlyphCount"] != 1:
                 smoke_warnings.append(f"Windows 将完整表情拆开了：{entry.key}")
             if entry.is_text and image["colorPixels"] != 0:
                 smoke_warnings.append(f"Windows 的文字形态有颜色差异：{entry.key}")
@@ -602,17 +672,20 @@ def build(args):
         # shape correctly in isolation but TextLayout paints only a black flag.
         progress("render", "核对全部完整序列的 Windows 实际绘制字形", 90)
         render_entries = [entry for entry in entries if out_support[entry.points][0]]
-        actual = run_renderer(Path(args.renderer), candidate, render_entries, output / "sequence-render", [32])
+        render_emoji18 = [entry for entry in emoji18 if built.support(entry)[0]]
+        actual = run_renderer(Path(args.renderer), candidate, render_entries + render_emoji18,
+                              output / "sequence-render", [32], metrics_only=True)
+        update_emoji18_render(report["emoji18"], emoji18, built, actual, 32)
         mismatches = []
         for entry in render_entries:
             image = actual[entry.points][32]
             expected = [glyph["id"] for glyph in built.shape(entry.points)]
-            observed = image["glyphIndices"]
-            if (len(expected) != 1 or expected[0] not in observed
-                    or image.get("visibleGlyphCount", image["glyphCount"]) != 1
+            observed = image["visibleGlyphIndices"]
+            if (len(expected) != 1 or observed != expected
                     or (entry.is_text and image["colorPixels"] != 0)):
                 mismatches.append({"codepoints": entry.key, "name": entry.name,
-                                   "expectedGlyphIds": expected, "actualGlyphIds": observed})
+                                   "expectedGlyphIds": expected, "actualGlyphIds": image["glyphIndices"],
+                                   "actualVisibleGlyphIds": observed})
         report["nativeSequenceMismatches"] = mismatches
         report["checks"]["nativeRenderedSequenceCount"] = len(render_entries)
         report["checks"]["nativeMatchingSequenceCount"] = len(render_entries) - len(mismatches)

@@ -1,5 +1,4 @@
 using System;
-using System.Threading;
 
 namespace AesPicker
 {
@@ -11,6 +10,7 @@ namespace AesPicker
             string command = "status";
             bool json = false;
             bool background = false;
+            bool managedLaunch = false;
             bool explicitCommand = false;
             int cleanupParentProcessId = 0;
             string cleanupToken = null;
@@ -26,16 +26,23 @@ namespace AesPicker
             {
                 i = 0;
             }
+            // Detect JSON mode first so an invalid option still produces a
+            // machine response when the caller puts --json after it.
+            json = args != null && Array.Exists(args, arg => string.Equals(arg, "--json", StringComparison.OrdinalIgnoreCase));
 
             for (; args != null && i < args.Length; i++)
             {
                 if (string.Equals(args[i], "--json", StringComparison.OrdinalIgnoreCase))
                 {
-                    json = true;
+                    continue;
                 }
                 else if (string.Equals(args[i], "--background", StringComparison.OrdinalIgnoreCase))
                 {
                     background = true;
+                }
+                else if (string.Equals(args[i], "--managed-launch", StringComparison.OrdinalIgnoreCase) && !json && (command == "run" || command == "show"))
+                {
+                    managedLaunch = true;
                 }
                 else if (string.Equals(command, "cleanup", StringComparison.OrdinalIgnoreCase) && string.Equals(args[i], "--cleanup-parent", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
                 {
@@ -64,15 +71,11 @@ namespace AesPicker
                 return RunPanel(true, false, false);
             }
 
-            if (string.Equals(command, "run", StringComparison.OrdinalIgnoreCase))
+            if (!json && (command == "run" || command == "show"))
             {
-                return RunPanel(false, background, json);
+                return RunPanel(command == "show", background, managedLaunch);
             }
-            if (string.Equals(command, "show", StringComparison.OrdinalIgnoreCase))
-            {
-                return RunPanel(true, false, json);
-            }
-            if (string.Equals(command, "cleanup", StringComparison.OrdinalIgnoreCase))
+            if (command == "cleanup")
             {
                 ControllerResult cleanup = Lifecycle.CleanupAfterParentExit(cleanupParentProcessId, cleanupToken);
                 if (json) { Console.Out.WriteLine(cleanup.ToJson()); }
@@ -80,25 +83,39 @@ namespace AesPicker
             }
 
             ControllerResult result;
-            if (string.Equals(command, "enable", StringComparison.OrdinalIgnoreCase))
+            switch (command)
             {
-                result = Lifecycle.Enable();
-            }
-            else if (string.Equals(command, "disable", StringComparison.OrdinalIgnoreCase))
-            {
-                result = Lifecycle.Disable();
-            }
-            else if (string.Equals(command, "status", StringComparison.OrdinalIgnoreCase))
-            {
-                result = Lifecycle.Status();
-            }
-            else if (string.Equals(command, "uninstall", StringComparison.OrdinalIgnoreCase))
-            {
-                result = Lifecycle.Uninstall();
-            }
-            else
-            {
-                return WriteFailure(command, json, "invalid_command", "支持的命令：enable、disable、status、uninstall、run、show。");
+                case "run":
+                case "show":
+                case "start":
+                    result = Lifecycle.StartSession(command);
+                    break;
+                case "stop":
+                    result = Lifecycle.Stop();
+                    break;
+                case "startup-on":
+                case "startup-off":
+                    result = Lifecycle.ConfigureStartup(command == "startup-on");
+                    result.Command = command;
+                    break;
+                case "upgrade":
+                    result = Lifecycle.Upgrade();
+                    break;
+                case "enable":
+                    result = Lifecycle.Enable();
+                    break;
+                case "disable":
+                    result = Lifecycle.Disable();
+                    break;
+                case "status":
+                    result = Lifecycle.Status();
+                    break;
+                case "uninstall":
+                    result = Lifecycle.Uninstall();
+                    break;
+                default:
+                    return WriteFailure(command, json, "invalid_command",
+                        "支持的命令：show、run、start、stop、startup-on、startup-off、upgrade、enable、disable、status、uninstall。");
             }
 
             if (json)
@@ -119,7 +136,7 @@ namespace AesPicker
             return result.Success ? 0 : 1;
         }
 
-        private static int RunPanel(bool showImmediately, bool background, bool json)
+        private static int RunPanel(bool showImmediately, bool background, bool managedLaunch)
         {
             try
             {
@@ -128,41 +145,22 @@ namespace AesPicker
                     Lifecycle.HideConsoleWindow();
                 }
 
-                PanelRuntime runtime = Lifecycle.TryAcquireRuntime();
+                PanelRuntime runtime = Lifecycle.TryAcquireRuntime(managedLaunch);
                 if (runtime == null)
                 {
-                    bool showSignaled = true;
-                    if (showImmediately)
-                    {
-                        showSignaled = Lifecycle.SignalShow();
-                    }
-                    if (json)
-                    {
-                        Console.Out.WriteLine(ControllerResult.Create(showSignaled, showImmediately ? "show" : "run", showImmediately ? (showSignaled ? "show_signaled" : "failed") : "already_running", showImmediately ? (showSignaled ? "已请求显示当前会话的面板窗口。" : "面板实例已退出，未显示窗口。") : "面板后台已在当前会话中运行。", Lifecycle.IsInstalled(), Lifecycle.IsEnabled(), showSignaled ? "" : "show_target_exited").ToJson());
-                    }
-                    else if (showImmediately && !showSignaled)
-                    {
-                        System.Windows.Forms.MessageBox.Show("面板实例已退出，未显示窗口。", "Apple Emoji Switcher", System.Windows.Forms.MessageBoxButtons.OK, System.Windows.Forms.MessageBoxIcon.Warning);
-                    }
-                    return showSignaled ? 0 : 1;
+                    if (showImmediately) Lifecycle.ShowExistingPanel();
+                    return 0;
                 }
 
                 using (runtime)
                 {
-                    runtime.StopEvent.Reset();
-                    runtime.ReadyEvent.Reset();
                     PanelApplication.Run(Lifecycle.GetInstalledDataRootOrCurrent(), runtime.StopEvent, runtime.ReadyEvent, showImmediately);
                 }
                 return 0;
             }
             catch (Exception ex)
             {
-                string reason = Lifecycle.GetFailureReason(ex);
-                if (json)
-                {
-                    Console.Out.WriteLine(ControllerResult.Create(false, showImmediately ? "show" : "run", "failed", "面板后台启动失败。", Lifecycle.IsInstalled(), Lifecycle.IsEnabled(), reason).ToJson());
-                }
-                else if (!background)
+                if (!background)
                 {
                     if (showImmediately)
                     {
@@ -183,10 +181,9 @@ namespace AesPicker
 
         private static int WriteFailure(string command, bool json, string reason, string message)
         {
-            ControllerResult result = ControllerResult.Create(false, command, "failed", message, Lifecycle.IsInstalled(), Lifecycle.IsEnabled(), reason);
             if (json)
             {
-                Console.Out.WriteLine(result.ToJson());
+                Console.Out.WriteLine(Lifecycle.Failure(command, new LifecycleException(reason, message)).ToJson());
             }
             else
             {

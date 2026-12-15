@@ -21,6 +21,7 @@ def fake_members() -> dict[str, bytes]:
         "fonts.lock.json": b"{}\n",
         "offline-resources.json": (json.dumps(resources) + "\n").encode("utf-8"),
         "AppleEmojiSwitcher.ps1": b"# gui\n",
+        "AppleEmojiSwitcher.exe": b"MZ\0\0",
         "启动.vbs": b"' gui launcher\n",
         "表情面板.vbs": b"' panel launcher\n",
         "bin/PanelController.exe": b"MZ\0\0",

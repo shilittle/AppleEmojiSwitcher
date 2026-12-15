@@ -97,6 +97,10 @@ namespace AppleEmojiSwitcher
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool CreateHardLink(string fileName, string existingFileName, IntPtr securityAttributes);
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFile(string fileName, uint desiredAccess, FileShare shareMode,
+            IntPtr securityAttributes, FileMode creationDisposition, uint flags, IntPtr templateFile);
+
         [StructLayout(LayoutKind.Sequential)]
         private struct LUID
         {
@@ -215,6 +219,29 @@ namespace AppleEmojiSwitcher
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateHardLink for the transaction anchor failed.");
         }
 
+        private static BY_HANDLE_FILE_INFORMATION GetFileIdentity(string path)
+        {
+            // A zero-access handle can identify an inode without reading its font data.
+            using (SafeFileHandle handle = CreateFile(path, 0, FileShare.ReadWrite | FileShare.Delete,
+                IntPtr.Zero, FileMode.Open, 0, IntPtr.Zero))
+            {
+                if (handle.IsInvalid)
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not open " + path + " for file identity.");
+                BY_HANDLE_FILE_INFORMATION info;
+                if (!GetFileInformationByHandle(handle.DangerousGetHandle(), out info))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not identify " + path + ".");
+                return info;
+            }
+        }
+
+        public static bool IsSameFile(string firstPath, string secondPath)
+        {
+            BY_HANDLE_FILE_INFORMATION first = GetFileIdentity(firstPath);
+            BY_HANDLE_FILE_INFORMATION second = GetFileIdentity(secondPath);
+            return first.VolumeSerialNumber == second.VolumeSerialNumber &&
+                first.FileIndexHigh == second.FileIndexHigh && first.FileIndexLow == second.FileIndexLow;
+        }
+
         public static void ProtectTransactionDirectory(string path)
         {
             EnableRestorePrivilege();
@@ -223,12 +250,29 @@ namespace AppleEmojiSwitcher
             new DirectoryInfo(path).SetAccessControl(security);
         }
 
+        private static FileSecurity TransactionFileSecurity()
+        {
+            FileSecurity security = new FileSecurity();
+            security.SetSecurityDescriptorSddlForm("O:BAG:SYD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120089;;;BU)", OwnerGroupAndDacl);
+            return security;
+        }
+
         public static void ProtectTransactionFile(string path)
         {
             EnableRestorePrivilege();
-            FileSecurity security = new FileSecurity();
-            security.SetSecurityDescriptorSddlForm("O:BAG:SYD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120089;;;BU)", OwnerGroupAndDacl);
-            new FileInfo(path).SetAccessControl(security);
+            new FileInfo(path).SetAccessControl(TransactionFileSecurity());
+        }
+
+        public static void CopyProtectedStageFont(string source, string destination)
+        {
+            EnableRestorePrivilege();
+            const int bufferSize = 81920;
+            using (FileStream input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (FileStream output = new FileStream(destination, FileMode.CreateNew, FileSystemRights.WriteData,
+                FileShare.None, bufferSize, FileOptions.SequentialScan, TransactionFileSecurity()))
+            {
+                input.CopyTo(output, bufferSize);
+            }
         }
 
         public static void QueueReplaceAtRestart(string source, string destination)
@@ -266,9 +310,8 @@ namespace AppleEmojiSwitcher
         }
 
         // The replacement target keeps this extra SYSTEM rule until Session
-        // Manager consumes it at boot.  The staged successor has the original
-        // descriptor; the one-shot finalizer restores the old shared inode
-        // through its anchor after boot.
+        // Manager consumes it at boot. The finalizer restores this inode
+        // through its anchor and sets the successor's output descriptor.
         public static string GrantSystemDeleteUntilReboot(string path)
         {
             EnableTakeOwnershipAndRestorePrivileges();

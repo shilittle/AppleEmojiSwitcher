@@ -182,10 +182,14 @@ class PortablePackages(unittest.TestCase):
         self.assertEqual(sum(n.startswith('picker/data/images/') for n in members), 3963)
         for name in ('scripts/build-picker.py', 'scripts/build-picker-assets.py',
                      'native/picker/PickerAssets.cs', 'native/picker/PanelUi.cs',
+                     'scripts/build-desktop.py', 'scripts/wpf_build.py', 'native/desktop/Manager.cs',
+                     'native/views/Main.xaml', 'native/views/Picker.xaml', 'native/views/Theme.xaml',
+                     'native/samples/Apple0.png', 'builder/emoji18-new.txt',
                      'picker/data/catalog.tsv', 'picker/sources/emoji-test-18.0.0.txt'):
             self.assertIn(name, members)
         self.assertFalse(any(n.endswith(('.exe', '.dll', '.pdb')) for n in members))
         runtime = package.package_members(ROOT, 'gui')
+        self.assertIn("AppleEmojiSwitcher.exe", runtime)
         self.assertFalse(any(n.startswith(('native/', 'tests/', 'picker/', 'scripts/')) for n in runtime))
 
     def test_standalone_is_exact_release_binary(self):

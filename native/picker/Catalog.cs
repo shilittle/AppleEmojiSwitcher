@@ -177,6 +177,22 @@ namespace AesPicker
                 }
                 if (matches) result.Add(entry);
             }
+            if (terms.Count != 0)
+            {
+                string exact = String.Join(" ", terms);
+                var first = new List<CatalogEntry>();
+                var others = new List<CatalogEntry>();
+                foreach (var entry in result)
+                {
+                    bool match = entry.Sequence == exact || entry.NameZh == exact ||
+                        String.Equals(entry.NameEn, exact, StringComparison.OrdinalIgnoreCase) ||
+                        String.Equals(entry.Id, exact, StringComparison.OrdinalIgnoreCase) ||
+                        String.Equals(entry.Id.Replace('-', ' '), exact, StringComparison.OrdinalIgnoreCase);
+                    (match ? first : others).Add(entry);
+                }
+                first.AddRange(others);
+                return first;
+            }
             return result;
         }
 

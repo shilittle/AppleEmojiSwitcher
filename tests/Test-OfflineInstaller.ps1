@@ -61,10 +61,10 @@ try {
     }
 
     $owner = Join-Path $target 'installer-owner.txt'
-    $payloadFile = Join-Path $target 'AppleEmojiSwitcher.ps1'
+    $payloadFile = Join-Path $target 'AppleEmojiSwitcher.exe'
     $controller = Join-Path $target 'bin\PanelController.exe'
     $font = Join-Path $target 'resources\font\AppleColorEmoji-Windows.ttf'
-    foreach ($path in @($owner, $payloadFile, $controller, $font, (Join-Path $target 'uninstall.exe'))) {
+    foreach ($path in @($owner, $payloadFile, (Join-Path $target 'AppleEmojiSwitcher.ps1'), $controller, $font, (Join-Path $target 'uninstall.exe'))) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
             throw ("Isolated installation missed file: {0}" -f $path)
         }
@@ -121,7 +121,7 @@ try {
     if (-not (Test-Path -LiteralPath $sentinel -PathType Leaf)) {
         throw 'Uninstall deleted an unknown user file.'
     }
-    foreach ($path in @($owner, $controller, (Join-Path $target 'uninstall.exe'))) {
+    foreach ($path in @($owner, $payloadFile, $controller, (Join-Path $target 'uninstall.exe'))) {
         if (Test-Path -LiteralPath $path) {
             throw ("Uninstall did not remove its file: {0}" -f $path)
         }

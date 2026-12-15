@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from wpf_build import wpf_inputs
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -50,7 +51,9 @@ def build(root: Path = ROOT, stub: bool = False, force: bool = False) -> dict:
     stamp = build_dir / (name + '.build.json')
     inputs = [*sources, source_dir / 'app.manifest', source_dir / 'panel.ico', Path(__file__), compiler]
     if not stub:
-        inputs.append(assets)
+        shared, wpf_args, markup = wpf_inputs(root, compiler, 'Picker')
+        sources.extend(shared)
+        inputs.extend([assets, *shared, *markup, root / 'scripts/wpf_build.py'])
     fingerprint = hashlib.sha256('\n'.join(digest(path) for path in inputs).encode('ascii')).hexdigest()
     if not force and output.is_file() and stamp.is_file():
         try:
@@ -69,6 +72,7 @@ def build(root: Path = ROOT, stub: bool = False, force: bool = False) -> dict:
     if stub:
         arguments.append('/define:AES_LIFECYCLE_STUB')
     else:
+        arguments.extend(wpf_args)
         arguments.append('/resource:' + str(assets) + ',AesPicker.Assets')
     subprocess.run([*arguments, *map(str, sources)], check=True, cwd=root)
     output.parent.mkdir(parents=True, exist_ok=True)

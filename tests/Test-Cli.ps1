@@ -8,6 +8,7 @@ $packageRoot = Split-Path -Parent $PSScriptRoot
 $cliPath = Join-Path $packageRoot 'AppleEmojiSwitcher.Cli.ps1'
 $fixtureName = 'AesCliFixture-' + [guid]::NewGuid().ToString('N')
 $fixtureRoot = Join-Path ([IO.Path]::GetTempPath()) $fixtureName
+$originalLocalAppData = $env:LOCALAPPDATA
 
 function Assert-AesCliTest {
     param([bool]$Condition, [string]$Message)
@@ -27,6 +28,7 @@ try {
     # invocation name.  The tests replace boundary functions below; no font,
     # UAC, registry, queue, or network operation is reached.
     . $cliPath
+    Initialize-AesCliRuntime
 
     Assert-AesCliTest ((Resolve-AesCliCommand 'INSTALL') -eq 'Install') 'install 命令未被识别。'
     Assert-AesCliTest ((Resolve-AesCliCommand ' verify ') -eq 'Verify') 'verify 命令未被识别。'
@@ -36,11 +38,9 @@ try {
     $eofChoice = @(Resolve-AesCliMenuChoice $null)
     Assert-AesCliTest ($eofChoice.Count -eq 1 -and $null -eq $eofChoice[0]) 'EOF 未被当作退出处理。'
 
-    $uac = Get-AesCliUacDeniedResult
-    Assert-AesCliTest ([int]$uac.ExitCode -eq 1223) '拒绝 UAC 没有返回 1223。'
-    Assert-AesCliTest ($uac.Message -match '未修改系统字体') '拒绝 UAC 的说明不清楚。'
     Assert-AesCliTest ((Get-AesCliStateExitCode @{ Status = 'PendingInstall'; RestartRequired = $true }) -eq 3010) '待重启状态没有返回 3010。'
     Assert-AesCliTest ((Get-AesCliStateExitCode @{ Status = 'Denied' }) -eq 1) '事务拒绝没有返回失败码。'
+    Assert-AesCliTest ((Get-AesCliStateExitCode @{ Status = 'Cancelling'; RestartRequired = $true }) -eq 1) '取消未完成时错误提示为应重启。'
 
     $driftState = [ordered]@{
         Status = 'ExternalDrift'
@@ -67,6 +67,7 @@ try {
     Assert-AesCliTest ($driftVerifyMessage -match '外部字体改动' -and $driftVerifyMessage -match '只读核验') 'verify 没有以中文说明 ExternalDrift 的只读诊断边界。'
 
     [IO.Directory]::CreateDirectory($fixtureRoot) | Out-Null
+    $env:LOCALAPPDATA = Join-Path $fixtureRoot 'local'
 
     $reparseTarget = Join-Path $fixtureRoot 'reparse-target'
     $rootJunction = Join-Path $fixtureRoot 'root-junction'
@@ -84,13 +85,6 @@ try {
     try { Initialize-AesCliDirectories } catch { $logsJunctionRejected = $_.Exception.Message -match '重解析点' }
     Assert-AesCliTest $logsJunctionRejected 'CLI logs 目录的 junction 没有被拒绝。'
 
-    $resultParent = Join-Path $fixtureRoot 'result-parent'
-    [IO.Directory]::CreateDirectory((Join-Path $resultParent 'runs')) | Out-Null
-    $linkedResultId = [guid]::NewGuid().ToString('N')
-    New-AesCliTestJunction -Link (Join-Path (Join-Path $resultParent 'runs') ($linkedResultId + '.json')) -Target (Join-Path $fixtureRoot 'result-target')
-    $resultLinkRejected = $false
-    try { Get-AesCliResultPath -Root $resultParent -Id $linkedResultId | Out-Null } catch { $resultLinkRejected = $_.Exception.Message -match '重解析点' }
-    Assert-AesCliTest $resultLinkRejected 'CLI 结果文件目标 junction 没有被拒绝。'
     $script:AesCliDataRoot = $null
 
     $fontPath = Join-Path $fixtureRoot '固定 字体.ttf'
@@ -165,7 +159,17 @@ try {
     $restoreCode = Invoke-AesCliRestore
     Assert-AesCliTest ($restoreCode -eq 1 -and $script:mutationCalls -eq 0) '没有有效备份时 restore 没有在 CLI 前置检查中拒绝。'
 
-    function Test-AesCliAdministrator { return $true }
+    $script:fakeState.Status = 'Original'
+    Assert-AesCliTest ((Invoke-AesCliRestore) -eq 0 -and $script:mutationCalls -eq 0) '原生字体无需备份和提权即可确认已恢复。'
+
+    $script:fakeState = @{ Supported = $true; Status = 'Finalizing'; BackupValid = $true; Reason = 'finalizer active' }
+    Assert-AesCliTest ((Invoke-AesCliInstall) -eq 1 -and (Invoke-AesCliRestore) -eq 1 -and (Invoke-AesCliCancel) -eq 1 -and $script:mutationCalls -eq 0) '收尾期间仍允许 CLI 变更。'
+    $script:fakeState.Status = 'Cancelling'
+    Assert-AesCliTest ((Invoke-AesCliInstall) -eq 1 -and (Invoke-AesCliRestore) -eq 1 -and $script:mutationCalls -eq 0) '取消重试期间仍允许 CLI 替换或恢复。'
+    $null = Invoke-AesCliCancel
+    Assert-AesCliTest ($script:mutationCalls -eq 1) '取消重试没有进入 CLI 事务。'
+
+    function Test-AesAdministrator { return $true }
     function Import-AesCliTransaction { }
     function Undo-AesPendingOperation { return @{ Status = 'Cancelled'; Reason = '' } }
     $script:fakeState = @{ Supported = $true; Status = 'ExternalDrift'; BackupExists = $true; BackupValid = $true; InstallationMode = 'Unknown' }
@@ -181,29 +185,58 @@ try {
     $noBackupVerifyMessage = Get-AesCliVerifyMessage -Verification @{ VerificationPassed = $true } -State @{ Status = 'Installed'; InstallationMode = 'Pinned'; BackupValid = $false }
     Assert-AesCliTest ($noBackupVerifyMessage -match '没有有效的 Windows 原始字体备份' -and $noBackupVerifyMessage -match '无法由本程序恢复') 'verify 没有诚实说明已安装字体缺少原始备份。'
 
-    $unicodeRoot = Join-Path $fixtureRoot '用户 空格\CLI 数据'
-    $runId = [guid]::NewGuid().ToString('N')
-    $arguments = @(Get-AesCliElevationArguments -Action 'Install' -Id $runId -Root $unicodeRoot -FontPath $fontPath)
-    Assert-AesCliTest ($arguments -contains $unicodeRoot) '带中文和空格的数据目录没有原样传递给提权子进程。'
+    $arguments = @(Get-AesCliElevationArguments -Action 'Install' -FontPath $fontPath)
+    Assert-AesCliTest ($arguments -notcontains '-DataRoot') '向管理员子进程传递了可选的结果目录。'
     Assert-AesCliTest ($arguments -contains $fontPath) '带空格的字体路径没有原样传递给提权子进程。'
     $quoted = (($arguments | ForEach-Object { ConvertTo-AesCommandLineArgument -Value $_ }) -join ' ')
-    Assert-AesCliTest ($quoted -match [regex]::Escape('"' + $unicodeRoot + '"')) '带中文和空格的数据目录没有正确命令行引用。'
-    $consentArguments = @(Get-AesCliElevationArguments -Action 'Install' -Id $runId -Root $unicodeRoot -FontPath $fontPath -AllowNoOriginalBackup)
+    Assert-AesCliTest ($quoted -match [regex]::Escape('"' + $fontPath + '"')) '带中文和空格的字体路径没有正确命令行引用。'
+    $consentArguments = @(Get-AesCliElevationArguments -Action 'Install' -FontPath $fontPath -AllowNoOriginalBackup)
     Assert-AesCliTest ($consentArguments -contains '-AllowNoOriginalBackup') '无备份同意没有传递到 UAC 子进程参数。'
     Assert-AesCliTest ([bool](Resolve-AesCliOptions -Arguments @('--allow-no-original-backup') -Command 'install').AllowNoOriginalBackup) '非交互无备份选项没有被识别。'
     $invalidOptionRejected = $false
     try { Resolve-AesCliOptions -Arguments @('--unknown') -Command 'install' | Out-Null } catch { $invalidOptionRejected = $true }
     Assert-AesCliTest $invalidOptionRejected '未知 CLI 选项没有被拒绝。'
 
-    $resultRoot = Join-Path $fixtureRoot 'result-root'
-    $resultId = [guid]::NewGuid().ToString('N')
-    $started = [DateTime]::UtcNow
-    Write-AesCliRunResult -Root $resultRoot -Id $resultId -Action 'Cancel' -ExitCode 1 -Message '具体取消错误' -State @{ Status = 'Failed' } | Out-Null
-    $result = Read-AesCliRunResult -Root $resultRoot -Id $resultId -Action 'Cancel' -StartedUtc $started.AddMinutes(-1) -ProcessExitCode 1
-    Assert-AesCliTest ($result.message -eq '具体取消错误') '管理员子进程的具体错误没有返回给父进程。'
-    $mismatchRejected = $false
-    try { Read-AesCliRunResult -Root $resultRoot -Id $resultId -Action 'Cancel' -StartedUtc $started.AddMinutes(-1) -ProcessExitCode 0 | Out-Null } catch { $mismatchRejected = $true }
-    Assert-AesCliTest $mismatchRejected '不一致的管理员进程退出码被接受。'
+    $workerScript = Join-Path $fixtureRoot '回执 子进程.ps1'
+    Copy-Item -LiteralPath (Join-Path $packageRoot 'lib\Common.ps1') -Destination $fixtureRoot
+    [IO.File]::WriteAllText($workerScript, @'
+param($RunId, $ReceiptId, $ResponseAction = 'Install', [switch]$WrongExit, [switch]$WrongId, [switch]$NoReceipt)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'Common.ps1')
+if ($NoReceipt) { exit 1 }
+if ($WrongId) { $RunId = [guid]::NewGuid().ToString('N') }
+$code = Invoke-AesReceiptWorker -Action $ResponseAction -RunId $RunId -ReceiptId $ReceiptId -Mutation {
+    return @{ ExitCode = 3010; Message = '替换已安排'; State = @{ Status = 'PendingInstall' } }
+}
+if ($WrongExit) { exit 0 }
+exit $code
+'@, [Text.UTF8Encoding]::new($true))
+
+    $script:denyUac = $false
+    function Start-AesRunAsProcess {
+        param($Info)
+        if ($script:denyUac) { throw [ComponentModel.Win32Exception]::new(1223) }
+        if ($Info.Verb -ne 'runas') { throw '生产进程缺少提权请求。' }
+        $Info.UseShellExecute = $false
+        $Info.Verb = ''
+        $Info.CreateNoWindow = $true
+        return [Diagnostics.Process]::Start($Info)
+    }
+    $result = Invoke-AesElevationReceipt -ScriptPath $workerScript -Arguments @('-ResponseAction', 'Install') -Action Install -RunId ([guid]::NewGuid().ToString('N'))
+    Assert-AesCliTest ($result.ExitCode -eq 3010 -and $result.Message -eq '替换已安排' -and $result.State.Status -eq 'PendingInstall') '单向 UTF-8 回执丢失了中文、退出码或事务状态。'
+    foreach ($badArgs in @(@('-ResponseAction', 'Restore'), @('-ResponseAction', 'Install', '-WrongExit'), @('-ResponseAction', 'Install', '-WrongId'))) {
+        $mismatchRejected = $false
+        try { $null = Invoke-AesElevationReceipt -ScriptPath $workerScript -Arguments $badArgs -Action Install -RunId ([guid]::NewGuid().ToString('N')) }
+        catch { $mismatchRejected = $_.Exception.Message -match '回执与本次请求不一致' }
+        Assert-AesCliTest $mismatchRejected '操作、退出码或运行编号不一致的回执被接受。'
+    }
+    $missingReceiptRejected = $false
+    try { $null = Invoke-AesElevationReceipt -ScriptPath $workerScript -Arguments @('-NoReceipt') -Action Install -RunId ([guid]::NewGuid().ToString('N')) }
+    catch { $missingReceiptRejected = $_.Exception.Message -match '未返回本次操作的回执' }
+    Assert-AesCliTest $missingReceiptRejected '无回执的管理员进程结束后没有报告失败。'
+    $script:denyUac = $true
+    $uac = Invoke-AesElevationReceipt -ScriptPath $workerScript -Arguments @('-ResponseAction', 'Install') -Action Install -RunId ([guid]::NewGuid().ToString('N'))
+    Assert-AesCliTest ($uac.ExitCode -eq 1223 -and $uac.Message -match '未修改系统字体') '拒绝 UAC 没有保留退出码和中文说明。'
 
     $cmdText = [IO.File]::ReadAllText((Join-Path $packageRoot 'aes.cmd'), [Text.Encoding]::ASCII)
     $cliText = [IO.File]::ReadAllText($cliPath, [Text.Encoding]::UTF8)
@@ -235,6 +268,7 @@ try {
     Write-Output 'PASS CLI: command/menu routing, exit codes, fixed-font validation, GUI-mode no-download boundary, error propagation, UAC result contract, reparse-point rejection, Unicode/space quoting, real CMD help/status, and verify wording.'
 }
 finally {
+    $env:LOCALAPPDATA = $originalLocalAppData
     if (Test-Path -LiteralPath $fixtureRoot -PathType Container) {
         $expected = [IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetTempPath()) $fixtureName))
         if ([IO.Path]::GetFullPath($fixtureRoot).Equals($expected, [StringComparison]::OrdinalIgnoreCase) -and $fixtureName -match '^AesCliFixture-[a-f0-9]{32}$') {

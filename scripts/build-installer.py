@@ -73,7 +73,7 @@ def validate_offline_members(members: Mapping[str, bytes]) -> dict[str, bytes]:
             raise TypeError(f"Offline member {name} is not bytes")
         normalized[name] = data
 
-    required = {"fonts.lock.json", OFFLINE_RESOURCES_NAME, "AppleEmojiSwitcher.ps1", "启动.vbs",
+    required = {"fonts.lock.json", OFFLINE_RESOURCES_NAME, "AppleEmojiSwitcher.exe", "AppleEmojiSwitcher.ps1", "启动.vbs",
                 "表情面板.vbs", "bin/PanelController.exe"}
     missing = sorted(required.difference(normalized))
     if missing:
@@ -215,6 +215,7 @@ def build_installer(root: Path, output_dir: Path, resource_cache: Path, makensis
     # Match package.py: never put a stale controller binary in an installer
     # merely because an earlier build happened to leave one in bin/.
     subprocess.run([sys.executable, str(root / "scripts" / "build-picker.py")], check=True, cwd=root)
+    subprocess.run([sys.executable, str(root / "scripts" / "build-desktop.py")], check=True, cwd=root)
     members = payload_members(version, collect_members(root, resource_cache))
     output_dir.mkdir(parents=True, exist_ok=True)
     target = output_dir / f"AppleEmojiSwitcher-Offline-Setup-{version}.exe"
@@ -232,9 +233,9 @@ def build_installer(root: Path, output_dir: Path, resource_cache: Path, makensis
         compiler = find_makensis(makensis)
         temporary_output = temp / target.name
         script = root / "native" / "installer" / "AppleEmojiSwitcher.nsi"
-        args = [str(compiler), f"/DVERSION={version}", f"/DVERSION4={version4(version)}",
+        args = [str(compiler), "/OUTPUTCHARSET", "UTF8", f"/DVERSION={version}", f"/DVERSION4={version4(version)}",
                 f"/DOUTPUT={temporary_output}", f"/DPAYLOAD_NSH={include}", str(script)]
-        completed = subprocess.run(args, cwd=root, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        completed = subprocess.run(args, cwd=root, encoding="utf-8-sig", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if completed.returncode != 0:
             raise RuntimeError(f"makensis failed ({completed.returncode}):\n{completed.stdout}")
         if not temporary_output.is_file() or temporary_output.stat().st_size == 0:

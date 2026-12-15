@@ -339,6 +339,10 @@ function Test-AesUnicodeReady {
     foreach ($entry in $lockArtifacts) {
         $name = [string](Get-AesProperty -InputObject $entry -Name 'filename')
         $sha = ([string](Get-AesProperty -InputObject $entry -Name 'sha256')).ToLowerInvariant()
+        $file = Join-Path $UnicodeRoot (Get-AesSafeFileName -Name $name)
+        if (-not (Test-AesArtifact -Path $file -Sha256 $sha -Size (Get-AesProperty $entry 'size'))) {
+            return $false
+        }
         $found = $markerArtifacts | Where-Object {
             ([string](Get-AesProperty -InputObject $_ -Name 'Filename') -eq $name) -and
             ([string](Get-AesProperty -InputObject $_ -Name 'Sha256') -eq $sha)

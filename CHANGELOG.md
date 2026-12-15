@@ -1,5 +1,13 @@
 # 更新记录
 
+## v2.0.0 · 本地版
+
+- 主程序改为根目录的 C# WPF 应用 `AppleEmojiSwitcher.exe`。字体页内置实绘对比和自定义预览，后台继续使用 Windows PowerShell 5.1 执行字体事务，兼容既有原生备份。
+- 增强面板改为光标附近的 WPF 浮窗，保留单文件离线运行和 Emoji 18.0 目录。新增收藏、肤色偏好、连续输入、右键变体操作、F2 / F3 快捷键与搜索框文本优先复制。
+- 两个窗口共用跟随系统、浅色与深色主题。Win + . 和 Win + ; 可分别开关，面板会话与登录启动可独立管理。`panel.cmd` 增加 `show`、`run`、`start`、`stop`、`startup-on`、`startup-off`、`upgrade`，保留既有命令和 JSON 协议。
+- 完整字体的覆盖报告新增 19 个 Emoji 18.0 序列的字体支持和 Windows 实绘结果。此机的 19 个新增序列均缺字，面板可用 Noto 预览选取。三面地区旗的黑旗显示差异继续按兼容性警告记录。
+- 增加 `scripts/build-desktop.py`，沿用本地轻量包、单文件面板、离线 ZIP 和 NSIS 安装包构建。离线安装器的主程序入口改为 WPF EXE。
+
 ## v1.4.1 · 预览版（2026-10-02）
 
 - 新增内置 Apple Emoji TTF 的离线安装 EXE 和离线便携 ZIP；同时附带固定 Python、构建依赖及 Unicode 数据，准备资源全程无需下载。

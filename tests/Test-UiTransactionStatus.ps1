@@ -1,83 +1,147 @@
-﻿$ErrorActionPreference='Stop'
-. (Join-Path $PSScriptRoot '..\lib\Bootstrap.ps1')
-$tokens=$null; $errors=$null
-$ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '..\AppleEmojiSwitcher.ps1'),[ref]$tokens,[ref]$errors)
-foreach($name in @('Get-AesStateValue','Get-AesStateSummary','Get-AesUiInstallPolicy','Get-AesCurrentFontLabel','Get-AesExternalDriftDetails','Get-AesMutationResultStatus','Get-AesStatus','Assert-AesElevatedOutcome')) {
-    $node=$ast.Find({param($item) $item -is [Management.Automation.Language.FunctionDefinitionAst] -and $item.Name -eq $name},$true)
-    if($null -eq $node){throw ('Missing production function: '+$name)}
-    . ([scriptblock]::Create($node.Extent.Text))
+﻿$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2.0
+
+. (Join-Path $PSScriptRoot '..\AppleEmojiSwitcher.ps1')
+
+function Assert-AesEngine {
+    param([bool]$Condition, [string]$Message)
+    if (-not $Condition) { throw $Message }
 }
-$failed=Get-AesMutationResultStatus -State @{Status='Original'} -CoreResult @{Status='Failed';Reason='backup denied'}
-if($failed.Status -ne 'failed' -or $failed.Message -ne 'backup denied'){throw 'A rolled-back failure was incorrectly presented as success.'}
-$pending=Get-AesMutationResultStatus -State @{Status='PendingInstall'} -CoreResult @{Status='PendingInstall'}
-if($pending.Status -ne 'pending_reboot' -or -not $pending.PendingReboot){throw 'Pending operation was not reported.'}
-if((Get-AesCurrentFontLabel @{Status='Installed';InstallationMode='Pinned'}) -ne '苹果 Emoji（极简原版）'){throw 'GUI incorrectly described a CLI installation as supplemented.'}
-if((Get-AesCurrentFontLabel @{Status='Installed';InstallationMode='Built'}) -ne '苹果 Emoji + 原生补齐'){throw 'GUI lost the full-font mode label.'}
-if((Get-AesCurrentFontLabel @{Status='PendingInstall';InstallationMode='Pinned';CurrentHash=('a'*64);OriginalHash=('a'*64)}) -ne 'Segoe UI Emoji（Windows 原生）'){throw 'GUI claimed a queued font was already active.'}
-if((Get-AesCurrentFontLabel @{Status='ExternalDrift'}) -ne '检测到外部字体改动'){throw 'GUI did not label an externally changed font.'}
-$driftState=[ordered]@{
-    Status='ExternalDrift'
-    BackupExists=$true
-    BackupValid=$true
-    CurrentFont='C:\Windows\Fonts\seguiemj.ttf'
-    CurrentHash=('a' * 64)
-    OriginalHash=('b' * 64)
-    RecordedOutputHash=('c' * 64)
-    FontRegistryValue='seguiemj.ttf'
-    FontOwner='TrustedInstaller'
-    DiagnosticCode='FontBytesChanged'
-    BackupPath='C:\ProgramData\AppleEmojiSwitcher\original\seguiemj.ttf'
-    Reason='Current font bytes differ from both recorded identities.'
-}
-$summary=Get-AesStateSummary -State $driftState
-foreach($field in @('CurrentFont','CurrentHash','OriginalHash','RecordedOutputHash','FontRegistryValue','FontOwner','DiagnosticCode','BackupPath')) {
-    if(-not $summary.Contains($field)){throw ('GUI status summary omitted ExternalDrift field: '+$field)}
-    if([string]$summary[$field] -ne [string]$driftState[$field]){throw ('GUI status summary changed ExternalDrift field: '+$field)}
-}
-$driftDetails=Get-AesExternalDriftDetails -State $driftState
-foreach($expected in @('实际字体路径：','实际字体 SHA-256：','原始备份 SHA-256：','记录输出 SHA-256：','字体注册值：','字体所有者：','诊断码：FontBytesChanged','原因：','请勿删除或覆盖已有备份资料','Windows 更新','其他工具修改')) {
-    if($driftDetails -notmatch [regex]::Escape($expected)){throw ('GUI ExternalDrift details omitted: '+$expected)}
-}
-if((Get-AesExternalDriftDetails -State @{Status='Installed'}) -ne ''){throw 'GUI displayed drift details for a normal Installed state.'}
-if([string]::IsNullOrWhiteSpace((Get-AesExternalDriftDetails -State @{Status='ExternalDrift'}))){throw 'GUI failed to handle an ExternalDrift state with missing fields.'}
-$start=[DateTime]::UtcNow
-$script:childStatus=@{Timestamp=$start.AddSeconds(1).ToString('o');Action='Apply';Status='failed';Message='Actual queue verification error'}
-$script:StatusPath=[IO.Path]::GetTempFileName()
+
+$fixtureName = 'AES-UiStatus-' + [guid]::NewGuid().ToString('N')
+$fixture = Join-Path ([IO.Path]::GetTempPath()) $fixtureName
+[void][IO.Directory]::CreateDirectory($fixture)
 try {
-[IO.File]::WriteAllText($script:StatusPath,($script:childStatus | ConvertTo-Json))
-$message=$null
-try { Assert-AesElevatedOutcome -ExitCode 1 -ActionName 'Apply' -StartedUtc $start } catch { $message=$_.Exception.Message }
-if($message -ne 'Actual queue verification error'){throw 'The elevated child error was replaced with a generic exit code.'}
-$script:childStatus.Timestamp=$start.AddSeconds(-1).ToString('o')
-[IO.File]::WriteAllText($script:StatusPath,($script:childStatus | ConvertTo-Json))
-$message=$null
-try { Assert-AesElevatedOutcome -ExitCode 1 -ActionName 'Apply' -StartedUtc $start } catch { $message=$_.Exception.Message }
-if($message -eq 'Actual queue verification error' -or [string]::IsNullOrWhiteSpace($message)){throw 'A stale child status was accepted.'}
-Assert-AesElevatedOutcome -ExitCode 0 -ActionName 'Apply' -StartedUtc $start
-} finally { [IO.File]::Delete($script:StatusPath) }
-'PASS UI transaction status: modes distinguished; rollback failure retained; pending reboot correctly reported; fresh child error preserved and stale error ignored.'
+    $script:PackageRoot = Join-Path $fixture 'package'
+    $script:DataRoot = Join-Path $fixture 'ui'
+    $script:CachePath = Join-Path $fixture 'cache'
+    foreach ($child in @('bin', 'lib')) { [void][IO.Directory]::CreateDirectory((Join-Path $script:PackageRoot $child)) }
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\fonts.lock.json') -Destination $script:PackageRoot
+    $renderer = Join-Path $script:PackageRoot 'bin\EmojiRender.exe'
+    [IO.File]::WriteAllText($renderer, 'renderer fixture')
+    $rendererHash = Get-AesSha256 $renderer
 
-# Eligibility and backup trust are independent from transaction completion.
-foreach ($status in @('NoTrustedOriginalBackup','BackupSkipped','ExternalDrift','BackupCorrupt','MissingOriginalBackup')) {
-    $policy=Get-AesUiInstallPolicy @{Supported=$true;Status=$status;BackupExists=$true;BackupValid=$false}
-    if(-not $policy.CanApply -or $policy.CanRestore -or -not $policy.UsePinnedApple -or -not $policy.NeedsConfirmation){throw ('No-backup GUI policy failed: '+$status)}
-    if($policy.Warning -notmatch '跳过原始字体备份' -or $policy.Warning -notmatch '无法通过本程序恢复'){throw 'No-backup warning is incomplete.'}
-}
-foreach ($status in @('InterruptedTransaction','Unsupported','Error','NotApplied','PendingInstall','PendingRestore','Installed')) {
-    if((Get-AesUiInstallPolicy @{Supported=$true;Status=$status}).CanApply){throw ('Unsafe/duplicate GUI apply enabled: '+$status)}
-}
-$nativePolicy=Get-AesUiInstallPolicy @{Supported=$true;Status='Original';BackupValid=$false}
-if(-not $nativePolicy.CanApply -or $nativePolicy.UsePinnedApple -or -not $nativePolicy.NeedsConfirmation -or $nativePolicy.Warning -notmatch '先备份原生'){throw 'Native backup-first policy changed.'}
-if((Get-AesUiInstallPolicy @{Supported=$true;Status='OriginalWithBackup';BackupValid=$true}).NeedsConfirmation){throw 'Valid original backup unnecessarily warned as unavailable.'}
-if((Get-AesUiInstallPolicy @{Status='Installed';BackupExists=$true;BackupValid=$false}).CanRestore){throw 'Corrupt backup enabled restore.'}
-if(-not (Get-AesUiInstallPolicy @{Status='Installed';BackupValid=$true}).CanRestore){throw 'Valid backup disabled restore.'}
-if((Get-AesCurrentFontLabel @{Status='PendingInstall';BackupStatus='BackupSkipped'}) -match 'Windows 原生'){throw 'Unknown pending font was mislabeled native.'}
-foreach($status in @('NoTrustedOriginalBackup','BackupSkipped','MissingOriginalBackup','ConfirmationRequired')) {
-    if((Get-AesMutationResultStatus -State @{Status=$status} -CoreResult @{Status=$status;Reason='Consent required'}).Status -ne 'failed'){throw ('Unperformed mutation reported complete: '+$status)}
-}
-$skipSummary=Get-AesStateSummary @{Status='Installed';BackupValid=$false;BackupStatus='BackupSkipped';BackupReason='untrusted'}
-if($skipSummary.BackupValid -or $skipSummary.BackupStatus -ne 'BackupSkipped' -or $skipSummary.BackupReason -ne 'untrusted'){throw 'Backup skip evidence missing from GUI status.'}
-'PASS UI backup policy: no-backup confirmation, native-first, restore trust, pending labels and status evidence.'
+    $fontHash = '1' * 64
+    $otherHash = '2' * 64
+    $script:state = @{
+        Supported = $true; Status = 'Installed'; InstallationMode = 'Built'; CurrentHash = $fontHash
+        Build = 22631; VerificationPassed = $true; VerificationReason = 'verified fixture'; BackupValid = $true
+        OperationId = 'fixture-operation'; DiagnosticCode = 'FixtureCode'; Reason = ''; ExtraScalar = 42; ExtraObject = @{}
+    }
+    $script:verificationCalls = 0
+    $script:displayCalls = 0
+    function Import-AesTransaction {}
+    function Verify-AesInstallation { $script:verificationCalls++; return $script:state }
+    function Get-AesCurrentState { throw '读取完整快照超过一次。' }
 
-$driftPolicy=Get-AesUiInstallPolicy @{Supported=$true;Status='ExternalDrift';BackupValid=$true}
-if(-not $driftPolicy.CanApply -or -not $driftPolicy.NeedsConfirmation -or -not $driftPolicy.UsePinnedApple){throw 'External drift with trusted backup must confirm pinned replacement.'}
+    $coverage = Join-Path $script:DataRoot 'build\matching\coverage.json'
+    Write-AesJsonAtomic $coverage @{ status = 'passed_with_warnings'; outputSha256 = $fontHash }
+    Write-AesJsonAtomic (Join-Path $script:DataRoot 'build\other\coverage.json') @{ status = 'passed'; outputSha256 = $otherHash }
+    Write-AesJsonAtomic (Join-Path $script:DataRoot 'build\matching\renders\nested\coverage.json') @{ status = 'passed'; outputSha256 = $fontHash }
+    Write-AesJsonAtomic (Join-Path $script:DataRoot 'build\failed\coverage.json') @{ status = 'failed'; outputSha256 = $fontHash }
+    [IO.File]::SetLastWriteTimeUtc($coverage, [DateTime]::UtcNow.AddHours(-1))
+
+    $displayRoot = Join-Path $script:CachePath 'display-verification'
+    $script:matchingDisplay = Join-Path $displayRoot 'matching\display-verification.json'
+    $display = @{ status = 'passed_with_warnings'; fontSha256 = $fontHash; rendererSha256 = $rendererHash; windowsBuild = '22631.5000' }
+    Write-AesJsonAtomic $script:matchingDisplay $display
+    [IO.File]::SetLastWriteTimeUtc($script:matchingDisplay, [DateTime]::UtcNow.AddHours(-1))
+    foreach ($wrong in @(@{fontSha256 = $otherHash}, @{windowsBuild = '22631.5001'}, @{rendererSha256 = $otherHash})) {
+        $stale = $display.Clone()
+        foreach ($key in $wrong.Keys) { $stale[$key] = $wrong[$key] }
+        Write-AesJsonAtomic (Join-Path $displayRoot ('stale-' + @($wrong.Keys)[0] + '\display-verification.json')) $stale
+    }
+    Write-AesJsonAtomic (Join-Path $displayRoot 'matching\diagnostics\nested\display-verification.json') $display
+    [IO.File]::WriteAllText((Join-Path $script:PackageRoot 'lib\Verify-Display.ps1'), @'
+function Get-AesDisplayWindowsBuild { return '22631.5000' }
+function Invoke-AesDisplayVerification {
+    param($PackageRoot, $State, $OutputRoot)
+    $script:displayCalls++
+    return @{ Status = 'passed_with_warnings'; Message = '表情显示核验通过，报告中有兼容性提示。'; ReportPath = $script:matchingDisplay }
+}
+'@, [Text.UTF8Encoding]::new($true))
+
+    $inspection = Get-AesInspection
+    Assert-AesEngine ($script:verificationCalls -eq 1 -and $inspection.VerificationPassed) 'Inspect 重复读取状态或遗漏文件权限核验。'
+    Assert-AesEngine ($inspection.DisplayStatus -eq 'passed_with_warnings' -and $inspection.DisplayReport -eq $script:matchingDisplay) '显示报告没有匹配字体、完整 Windows 内部版本和渲染器。'
+    Assert-AesEngine ($inspection.CoveragePath -eq $coverage -and $inspection.SourceVersion -match '^macos-') '覆盖报告与实际输出不符，或丢失资源版本。'
+    Assert-AesEngine ($inspection.OperationId -eq 'fixture-operation' -and $inspection.ExtraScalar -eq 42 -and -not $inspection.Contains('ExtraObject')) 'Inspect 未保留原有标量字段。'
+    Assert-AesEngine ($null -eq $inspection.LogPath -and -not [IO.Directory]::Exists((Join-Path $script:DataRoot 'logs'))) 'Inspect 创建了日志目录。'
+
+    $display.status = 'failed'
+    Write-AesJsonAtomic $script:matchingDisplay $display
+    $inspection = Get-AesInspection
+    Assert-AesEngine ($inspection.DisplayStatus -eq 'failed' -and $inspection.DisplayReport -eq $script:matchingDisplay) '匹配的失败显示报告未用于状态。'
+    $script:state.VerificationPassed = $false
+    $inspection = Get-AesInspection
+    Assert-AesEngine ($inspection.DisplayStatus -eq 'none' -and $null -eq $inspection.DisplayReport) '文件权限失败时仍采用显示缓存。'
+    $script:state.VerificationPassed = $true
+    [IO.File]::Delete($script:matchingDisplay)
+    Assert-AesEngine ((Get-AesInspection).DisplayStatus -eq 'none') '不匹配或嵌套的显示报告被采用。'
+    $display.status = 'passed_with_warnings'
+    Write-AesJsonAtomic $script:matchingDisplay $display
+
+    $pending = @{ Supported = $true; Status = 'PendingInstall'; InstallationMode = 'Built'; PendingOutputHash = $otherHash; RecordedOutputHash = $fontHash }
+    Assert-AesEngine ((Get-AesCoveragePath $pending) -eq (Join-Path $script:DataRoot 'build\other\coverage.json')) '待重启覆盖报告使用了旧安装哈希。'
+
+    foreach ($status in @('NoTrustedOriginalBackup', 'BackupSkipped', 'ExternalDrift', 'BackupCorrupt', 'MissingOriginalBackup')) {
+        $policy = Get-AesOperationPolicy @{ Supported = $true; Status = $status; BackupExists = $true; BackupValid = $false }
+        Assert-AesEngine ($policy.CanApply -and $policy.UsePinnedApple -and $policy.NeedsConfirmation -and -not $policy.CanRestore -and $policy.Warning -match '无法通过本程序恢复') "无备份替换资格错误：$status"
+    }
+    $native = Get-AesOperationPolicy @{ Supported = $true; Status = 'Original'; BackupValid = $false }
+    Assert-AesEngine ($native.CanApply -and -not $native.UsePinnedApple -and $native.NeedsConfirmation) '原生字体应先尝试创建备份。'
+    $alreadyOriginal = Get-AesMutationPreflight 'Restore' @{ Supported = $true; Status = 'Original'; BackupValid = $false }
+    Assert-AesEngine ($alreadyOriginal.Status -eq 'original') '原生字体无需备份即可确认已恢复。'
+    $drift = Get-AesOperationPolicy @{ Supported = $true; Status = 'ExternalDrift'; BackupValid = $true }
+    Assert-AesEngine ($drift.CanApply -and $drift.NeedsConfirmation -and $drift.Warning -match '保留已有') '外部改动状态未保留有备份的确认内容。'
+    foreach ($status in @('Finalizing', 'VerificationFailed', 'InterruptedTransaction', 'Unsupported', 'Error')) {
+        $policy = Get-AesOperationPolicy @{ Supported = $true; Status = $status; BackupValid = $true }
+        Assert-AesEngine (-not ($policy.CanApply -or $policy.CanRestore -or $policy.CanCancel)) "允许对不合格状态发起操作：$status"
+    }
+    foreach ($status in @('PendingInstall', 'PendingRestore', 'Cancelling')) {
+        $policy = Get-AesOperationPolicy @{ Supported = $true; Status = $status; BackupValid = $true }
+        Assert-AesEngine (-not $policy.CanApply -and -not $policy.CanRestore -and $policy.CanCancel) "待重启或重试取消资格错误：$status"
+    }
+
+    $Action = 'Verify'
+    $RunId = [guid]::NewGuid().ToString('N')
+    $script:state.Status = 'VerificationFailed'
+    $script:state.VerificationPassed = $false
+    $script:verificationCalls = 0
+    $null = Invoke-AesWorkerAction
+    $failed = Read-AesJson $script:RunPath
+    Assert-AesEngine ($script:verificationCalls -eq 1 -and $script:displayCalls -eq 0 -and $failed.Status -eq 'installed_unverified' -and -not $failed.ReportPath) '文件权限不通过时调用了显示核验。'
+
+    $RunId = [guid]::NewGuid().ToString('N')
+    $script:state.Status = 'Installed'
+    $script:state.VerificationPassed = $true
+    $script:verificationCalls = 0
+    $null = Invoke-AesWorkerAction
+    $verified = Read-AesJson $script:RunPath
+    Assert-AesEngine ($script:verificationCalls -eq 1 -and $script:displayCalls -eq 1 -and $verified.ReportPath -eq $script:matchingDisplay -and $verified.Status -eq 'verified') 'Verify 重复读取了文件或丢失显示报告路径。'
+    Assert-AesEngine ($verified.RunId -eq $RunId -and $verified.Percent -eq 100 -and [IO.File]::Exists($verified.LogPath)) '运行进度缺少编号、终态或日志。'
+    Assert-AesEngine (-not [IO.File]::Exists((Join-Path $script:DataRoot 'status.json'))) '使用了旧全局状态文件。'
+    $rejected = $false
+    try { $null = Invoke-AesWorkerAction } catch [IO.IOException] { $rejected = $true }
+    Assert-AesEngine ($rejected -and (Read-AesJson $script:RunPath).Status -eq 'verified') '重复运行编号覆盖了既有进度。'
+
+    $Action = 'Apply'
+    $RunId = [guid]::NewGuid().ToString('N')
+    $script:RunPath = Join-Path $script:DataRoot ('runs\' + $RunId + '.json')
+    $script:CurrentLogPath = Join-Path $script:DataRoot 'logs\progress.log'
+    $script:RunPercent = 0
+    $last = 0
+    foreach ($event in @(@{ Stage = 'ready'; Percent = 100 }, @{ Stage = 'build'; Percent = 0 }, @{ Stage = 'build'; Percent = 95 }, @{ Stage = 'build'; Percent = 10 }, @{ Stage = 'build'; Percent = 100 })) {
+        $event.Message = '正在处理字体。'
+        Write-AesWorkerProgress $event
+        $progress = Read-AesJson $script:RunPath
+        Assert-AesEngine ($last -le $progress.Percent -and $progress.Percent -lt 85) '资源就绪或构建过程中出现进度回退。'
+        $last = $progress.Percent
+    }
+
+    'PASS UI transaction status: shared eligibility, one verified snapshot, report identity, isolated runs and monotonic progress.'
+}
+finally {
+    $expected = [IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetTempPath()) $fixtureName))
+    if ($fixture -eq $expected -and $fixtureName -match '^AES-UiStatus-[a-f0-9]{32}$') { Remove-Item -LiteralPath $fixture -Recurse -Force }
+}

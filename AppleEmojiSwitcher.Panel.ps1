@@ -1,7 +1,7 @@
 ﻿[CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('enable', 'disable', 'status', 'uninstall', 'help')]
+    [ValidateSet('show', 'run', 'start', 'stop', 'startup-on', 'startup-off', 'upgrade', 'enable', 'disable', 'status', 'uninstall', 'help')]
     [string]$Command = '',
     [string]$PackageRoot
 )
@@ -24,14 +24,18 @@ if (-not (Test-Path -LiteralPath $panelPath -PathType Leaf)) { throw ('缺少面
 
 function Show-AesPanelHelp {
     Write-Host 'AppleEmojiSwitcher 面板扩展'
-    Write-Host '用法：panel.cmd [enable|disable|status|uninstall|help]'
-    Write-Host '  enable    安装并启用面板扩展，注册当前用户登录启动'
-    Write-Host '  disable   停止增强面板并恢复系统快捷键'
-    Write-Host '  status    查看增强面板和登录启动状态'
-    Write-Host '  uninstall 卸载扩展及登录启动项，保留字体事务和备份'
-    Write-Host '  help      显示本帮助'
-    Write-Host ''
-    Write-Host '启用后 Win + . 打开独立增强面板；停用即可恢复 Windows 原生面板。'
+    Write-Host '用法：panel.cmd <命令>'
+    Write-Host '  show        打开面板窗口'
+    Write-Host '  run, start  在当前会话启动面板'
+    Write-Host '  stop        停止当前会话的面板'
+    Write-Host '  startup-on  设置登录时启动面板'
+    Write-Host '  startup-off 关闭登录时启动面板'
+    Write-Host '  upgrade     升级已安装的面板并启动，保留登录启动设置'
+    Write-Host '  enable      安装并启动面板，设置登录时启动'
+    Write-Host '  disable     停止面板并关闭登录启动'
+    Write-Host '  status      查看已安装版本、运行版本和登录启动状态'
+    Write-Host '  uninstall   卸载面板及登录启动项'
+    Write-Host '  help        显示本帮助'
 }
 
 function Resolve-AesPanelMenuChoice {

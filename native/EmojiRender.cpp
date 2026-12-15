@@ -36,6 +36,10 @@ namespace fs = std::filesystem;
 
 namespace {
 
+struct MissingGlyph final : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 struct Failure final : std::runtime_error {
     explicit Failure(const std::string& message) : std::runtime_error(message) {}
 };
@@ -229,6 +233,8 @@ struct Options {
     fs::path out;
     std::vector<float> sizes;
     bool diagnose = false;
+    bool metricsOnly = false;
+    bool preview = false;
 };
 
 Options ParseOptions(int argc, wchar_t** argv) {
@@ -242,10 +248,12 @@ Options ParseOptions(int argc, wchar_t** argv) {
         else if (arg == L"--requests") options.requests = argv[++i];
         else if (arg == L"--out") options.out = argv[++i];
         else if (arg == L"--sizes") options.sizes = ParseSizes(argv[++i]);
+        else if (arg == L"--preview") options.preview = true;
         else if (arg == L"--diagnose") options.diagnose = true;
+        else if (arg == L"--metrics-only") options.metricsOnly = true;
         else if (arg == L"--help" || arg == L"-h") {
             std::wcout << L"EmojiRender.exe --font FONT_FILE|@system --requests REQUESTS_TSV --out OUTPUT_DIR "
-                          L"--sizes 20,26,32,40,48,52,56,64,72,80,88,96 [--diagnose]\n";
+                          L"--sizes 20,26,32,40,48,52,56,64,72,80,88,96 [--diagnose] [--metrics-only | --preview]\n";
             std::exit(0);
         } else {
             throw Failure("Unknown argument: " + Utf8(arg));
@@ -253,6 +261,9 @@ Options ParseOptions(int argc, wchar_t** argv) {
     }
     if (options.font.empty() || options.requests.empty() || options.out.empty() || options.sizes.empty()) {
         throw Failure("--font, --requests, --out, and --sizes are required");
+    }
+    if (options.preview && (options.metricsOnly || options.font == L"@system" || options.sizes.size() != 1)) {
+        throw Failure("--preview requires one size and a private font file with PNG output");
     }
     if (options.font != L"@system" && !fs::is_regular_file(options.font)) {
         throw Failure("Font file does not exist: " + Utf8(options.font));
@@ -435,7 +446,7 @@ public:
         glyphs.resize(actualGlyphs);
         glyphProperties.resize(actualGlyphs);
         if (std::find(glyphs.begin(), glyphs.end(), static_cast<UINT16>(0)) != glyphs.end()) {
-            throw Failure("Requested font returned .notdef/tofu for " + request.id);
+            throw MissingGlyph("Requested font returned .notdef/tofu for " + request.id);
         }
         std::vector<float> advances(actualGlyphs);
         std::vector<DWRITE_GLYPH_OFFSET> offsets(actualGlyphs);
@@ -465,7 +476,7 @@ public:
         UINT64 inkPixels = 0;
         UINT64 colorPixels = 0;
         std::vector<UINT16> glyphs;
-        UINT32 visibleGlyphCount = 0;
+        std::vector<UINT16> visibleGlyphs;
     };
 
     Image Render(const Request& request, float size, const fs::path& imagePath) {
@@ -502,9 +513,10 @@ public:
             if (options_.diagnose) ProbeOutlineDraw(request, shaped, canvasWidth, canvasHeight, leftMargin, baselineY);
             throw Failure("Direct2D rendered no ink for " + request.id);
         }
-        std::vector<uint8_t> crop = Crop(pixels, canvasWidth, bounds);
-        fs::create_directories(imagePath.parent_path());
-        WritePng(imagePath, crop, bounds.width(), bounds.height());
+        if (!options_.metricsOnly) {
+            fs::create_directories(imagePath.parent_path());
+            WritePng(imagePath, Crop(pixels, canvasWidth, bounds), bounds.width(), bounds.height());
+        }
         Image result;
         result.path = imagePath;
         result.width = bounds.width();
@@ -515,8 +527,9 @@ public:
         result.inkPixels = bounds.inkPixels;
         result.colorPixels = bounds.colorPixels;
         result.glyphs = shaped.glyphs;
-        result.visibleGlyphCount = static_cast<UINT32>(std::count_if(
-            shaped.advances.begin(), shaped.advances.end(), [](float advance) { return std::fabs(advance) > 0.01f; }));
+        for (size_t i = 0; i < shaped.glyphs.size(); ++i) {
+            if (IsVisibleLayoutGlyph(shaped, i)) result.visibleGlyphs.push_back(shaped.glyphs[i]);
+        }
         return result;
     }
 
@@ -547,6 +560,19 @@ private:
         UINT32 height() const { return bottom - top; }
     };
 
+    bool IsVisibleLayoutGlyph(const Shaped& shaped, size_t index) const {
+        if (std::fabs(shaped.advances[index]) > 0.01f) return true;
+        // Combining marks can have zero advance and still paint. The layout also
+        // emits zero-advance empty glyphs for some selectors and tag characters.
+        const auto outlines = DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE | DWRITE_GLYPH_IMAGE_FORMATS_CFF;
+        if ((shaped.formats[index] & ~outlines) != DWRITE_GLYPH_IMAGE_FORMATS_NONE) return true;
+        DWRITE_GLYPH_METRICS metrics{};
+        Check(face_->GetDesignGlyphMetrics(&shaped.glyphs[index], 1, &metrics, FALSE),
+              "Measure zero-advance layout glyph");
+        return static_cast<int64_t>(metrics.advanceWidth) - metrics.leftSideBearing - metrics.rightSideBearing > 0 &&
+               static_cast<int64_t>(metrics.advanceHeight) - metrics.topSideBearing - metrics.bottomSideBearing > 0;
+    }
+
     Shaped CaptureLayoutShape(const Request& request, float size) const {
         ComPtr<GlyphRunCapture> capture;
         capture.Attach(new GlyphRunCapture());
@@ -563,7 +589,7 @@ private:
         }
         if (std::find(capture->glyphs().begin(), capture->glyphs().end(), static_cast<UINT16>(0)) !=
             capture->glyphs().end()) {
-            throw Failure("Text layout returned .notdef/tofu for " + request.id);
+            throw MissingGlyph("Text layout returned .notdef/tofu for " + request.id);
         }
         ComPtr<IDWriteFontFace4> layoutFace4;
         Check(capture->face()->QueryInterface(IID_PPV_ARGS(&layoutFace4)), "Query layout glyph-run font face");
@@ -580,8 +606,10 @@ private:
     }
 
     void Initialize() {
-        Check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic_)),
-              "Create WIC factory");
+        if (!options_.metricsOnly) {
+            Check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic_)),
+                  "Create WIC factory");
+        }
         Check(DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED, __uuidof(IDWriteFactory5),
                                   reinterpret_cast<IUnknown**>(factory_.GetAddressOf())),
               "Create DirectWrite factory");
@@ -851,6 +879,15 @@ private:
     UINT32 surfaceHeight_ = 0;
 };
 
+void WriteGlyphIds(std::ofstream& file, const std::vector<UINT16>& glyphs) {
+    file << '[';
+    for (size_t i = 0; i < glyphs.size(); ++i) {
+        if (i != 0) file << ',';
+        file << glyphs[i];
+    }
+    file << ']';
+}
+
 void WriteManifest(const fs::path& output, const Options& options, const Renderer* renderer,
                    const std::vector<Request>& requests, const std::vector<std::vector<Renderer::Image>>& images,
                    const std::string& status, const std::string& error) {
@@ -869,23 +906,26 @@ void WriteManifest(const fs::path& output, const Options& options, const Rendere
     for (size_t i = 0; i < requests.size(); ++i) {
         if (i != 0) file << ',';
         file << "\n    {\"id\": " << Json(requests[i].id) << ", \"codepoints\": "
-             << Json(requests[i].normalizedCodepoints) << ", \"images\": [";
+             << Json(requests[i].normalizedCodepoints);
+        if (options.preview && i < images.size() && images[i].empty()) file << ", \"missing\": true";
+        file << ", \"images\": [";
         if (i < images.size()) {
             for (size_t j = 0; j < images[i].size(); ++j) {
                 const auto& image = images[i][j];
                 if (j != 0) file << ',';
-                const fs::path relative = fs::relative(image.path, output);
-                file << "{\"size\": " << std::fixed << std::setprecision(2) << options.sizes[j]
-                     << ", \"path\": " << Json(relative.generic_string()) << ", \"width\": " << image.width
+                file << "{\"size\": " << std::fixed << std::setprecision(2) << options.sizes[j];
+                if (!options.metricsOnly) {
+                    file << ", \"path\": " << Json(fs::relative(image.path, output).generic_string());
+                }
+                file << ", \"width\": " << image.width
                      << ", \"height\": " << image.height << ", \"advance\": " << image.advance
                      << ", \"offsetX\": " << image.offsetX << ", \"offsetY\": " << image.offsetY
                      << ", \"inkPixels\": " << image.inkPixels << ", \"colorPixels\": " << image.colorPixels
-                     << ", \"glyphCount\": " << image.glyphs.size() << ", \"glyphIndices\": [";
-                for (size_t k = 0; k < image.glyphs.size(); ++k) {
-                    if (k != 0) file << ',';
-                    file << image.glyphs[k];
-                }
-                file << "], \"visibleGlyphCount\": " << image.visibleGlyphCount << "}";
+                     << ", \"glyphCount\": " << image.glyphs.size() << ", \"glyphIndices\": ";
+                WriteGlyphIds(file, image.glyphs);
+                file << ", \"visibleGlyphCount\": " << image.visibleGlyphs.size() << ", \"visibleGlyphIndices\": ";
+                WriteGlyphIds(file, image.visibleGlyphs);
+                file << '}';
             }
         }
         file << "]}";
@@ -904,14 +944,21 @@ int Run(int argc, wchar_t** argv) {
         for (const Request& request : requests) {
             std::vector<Renderer::Image> requestImages;
             for (const float size : options.sizes) {
-                renderer->PrepareLayout(request, size);
-                const fs::path imagePath = options.out / "images" / request.id /
-                                           (std::to_string(static_cast<int>(std::lround(size))) + ".png");
-                requestImages.push_back(renderer->Render(request, size, imagePath));
+                try {
+                    renderer->PrepareLayout(request, size);
+                    fs::path imagePath;
+                    if (!options.metricsOnly) {
+                        imagePath = options.out / "images" / request.id /
+                                    (std::to_string(static_cast<int>(std::lround(size))) + ".png");
+                    }
+                    requestImages.push_back(renderer->Render(request, size, imagePath));
+                } catch (const MissingGlyph&) {
+                    if (!options.preview) throw;
+                }
             }
             allImages.push_back(std::move(requestImages));
         }
-        WriteManifest(options.out, options, renderer.get(), requests, allImages, "passed", "");
+        WriteManifest(options.out, options, renderer.get(), requests, allImages, options.preview ? "preview" : "passed", "");
     } catch (const std::exception& e) {
         try {
             WriteManifest(options.out, options, renderer.get(), requests, allImages, "failed", e.what());

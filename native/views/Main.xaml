@@ -1,0 +1,295 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<!-- Apple Emoji Switcher 2.0 主窗口。系统标题栏；左侧导航 + 三个分区，纯 XAML 可切换。 -->
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Apple Emoji Switcher"
+        Width="920" Height="660" MinWidth="800" MinHeight="580"
+        WindowStartupLocation="CenterScreen"
+        FontFamily="Segoe UI Variable Text, Microsoft YaHei UI" FontSize="13"
+        TextElement.Foreground="{DynamicResource TextBrush}"
+        Background="{DynamicResource AppBackgroundBrush}"
+        FocusManager.FocusedElement="{Binding ElementName=PrimaryButton}">
+
+  <TabControl Style="{DynamicResource NavTabs}" TabStripPlacement="Left">
+
+    <!-- ==================== 字体 ==================== -->
+    <TabItem AutomationProperties.Name="字体" Style="{DynamicResource NavItem}">
+      <TabItem.Header>
+        <StackPanel Orientation="Horizontal">
+          <TextBlock Text="Aa" FontWeight="SemiBold" FontSize="14" Width="24" VerticalAlignment="Center" Foreground="{DynamicResource TextSecondaryBrush}"/>
+          <TextBlock Text="字体" VerticalAlignment="Center"/>
+        </StackPanel>
+      </TabItem.Header>
+
+      <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Margin="30,26,30,26">
+          <TextBlock x:Name="FontTitle" Text="Apple Emoji 已启用" FontSize="24" FontWeight="SemiBold"/>
+          <TextBlock x:Name="FontSubtitle" Style="{DynamicResource BodyText}" Text="系统表情字体状态正常" Margin="0,7,0,0"/>
+          <TextBlock x:Name="BackupText" Style="{DynamicResource CaptionText}" Text="原始 Windows 字体已备份，可随时恢复" Margin="0,5,0,0"/>
+
+          <!-- 真实渲染对比：两组各 8 幅原始位图 -->
+          <Border Style="{DynamicResource Card}" Margin="0,20,0,0">
+            <StackPanel>
+              <Grid>
+                <TextBlock Style="{DynamicResource SectionTitle}" Text="表情对比"/>
+                <TextBlock Style="{DynamicResource CaptionText}" Text="相同字符 · 两款字体实绘" HorizontalAlignment="Right" VerticalAlignment="Bottom"/>
+              </Grid>
+              <Grid Margin="0,14,0,2">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="76"/>
+                  <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                  <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <Border Grid.Row="0" Grid.Column="0" CornerRadius="11" Padding="10,3"
+                        Background="{DynamicResource AccentBrush}"
+                        HorizontalAlignment="Left" VerticalAlignment="Center">
+                  <TextBlock Text="Apple" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource AccentTextBrush}"/>
+                </Border>
+                <ItemsControl x:Name="AppleSamples" Grid.Row="0" Grid.Column="1" VerticalAlignment="Center">
+                  <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate>
+                      <UniformGrid Rows="1" Columns="8"/>
+                    </ItemsPanelTemplate>
+                  </ItemsControl.ItemsPanel>
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                      <Image Source="{Binding}" MaxWidth="46" MaxHeight="46" Margin="3"
+                             HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+                <Border Grid.Row="1" Grid.Column="0" CornerRadius="11" Padding="10,3" Margin="0,10,0,0"
+                        Background="{DynamicResource SurfaceAltBrush}"
+                        HorizontalAlignment="Left" VerticalAlignment="Center">
+                  <TextBlock Text="Windows" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                </Border>
+                <ItemsControl x:Name="WindowsSamples" Grid.Row="1" Grid.Column="1" VerticalAlignment="Center" Margin="0,10,0,0">
+                  <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate>
+                      <UniformGrid Rows="1" Columns="8"/>
+                    </ItemsPanelTemplate>
+                  </ItemsControl.ItemsPanel>
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                      <Image Source="{Binding}" MaxWidth="46" MaxHeight="46" Margin="3"
+                             HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </Grid>
+            </StackPanel>
+          </Border>
+
+          <!-- 自定义预览 -->
+          <Border Style="{DynamicResource Card}" Margin="0,14,0,0">
+            <StackPanel>
+              <TextBlock Style="{DynamicResource SectionTitle}" Text="自定义预览"/>
+              <Grid Margin="0,12,0,0">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <Grid>
+                  <TextBox x:Name="SampleInput" AutomationProperties.Name="输入要对比的表情"/>
+                  <ItemsControl x:Name="InputSamples" IsHitTestVisible="False"
+                                VerticalAlignment="Center" Margin="12,0,12,0">
+                    <ItemsControl.ItemsPanel>
+                      <ItemsPanelTemplate>
+                        <StackPanel Orientation="Horizontal"/>
+                      </ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate>
+                        <Image Source="{Binding}" Width="24" Height="24" Margin="0,0,3,0"/>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                  <TextBlock Text="输入或粘贴表情，最多 8 个" IsHitTestVisible="False"
+                             Foreground="{DynamicResource TextFaintBrush}"
+                             VerticalAlignment="Center" Margin="12,0,0,0">
+                    <TextBlock.Style>
+                      <Style TargetType="TextBlock">
+                        <Setter Property="Visibility" Value="Collapsed"/>
+                        <Style.Triggers>
+                          <DataTrigger Binding="{Binding Text, ElementName=SampleInput}" Value="">
+                            <Setter Property="Visibility" Value="Visible"/>
+                          </DataTrigger>
+                        </Style.Triggers>
+                      </Style>
+                    </TextBlock.Style>
+                  </TextBlock>
+                </Grid>
+                <Button x:Name="PreviewButton" Grid.Column="1" Content="预览" Margin="10,0,0,0"/>
+                <Button x:Name="ResetSamplesButton" Grid.Column="2" Content="重置示例" Margin="10,0,0,0"/>
+              </Grid>
+              <TextBlock x:Name="PreviewNote" Style="{DynamicResource CaptionText}" Text="输入表情，即刻对比两种字体的实际渲染效果" Margin="0,9,0,0"/>
+            </StackPanel>
+          </Border>
+
+          <!-- 操作区 -->
+          <Grid Margin="0,22,0,0">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="Auto"/>
+              <ColumnDefinition Width="Auto"/>
+              <ColumnDefinition Width="Auto"/>
+              <ColumnDefinition Width="Auto"/>
+              <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <Button x:Name="PrimaryButton" Style="{DynamicResource AccentButton}" Content="切换到 Apple" FontSize="14" Padding="22,8"/>
+            <Button x:Name="RestartButton" Grid.Column="1" Content="立即重启" Visibility="Collapsed" Margin="10,0,0,0"/>
+            <Button x:Name="VerifyButton" Grid.Column="2" Content="检查显示" Margin="10,0,0,0"/>
+            <Button x:Name="RefreshButton" Grid.Column="3" Content="刷新状态" Margin="10,0,0,0"/>
+          </Grid>
+
+          <Border x:Name="ProgressArea" Visibility="Collapsed" Margin="0,16,0,0">
+            <StackPanel>
+              <ProgressBar x:Name="Progress" Minimum="0" Maximum="100" Value="35"/>
+              <TextBlock x:Name="ProgressText" Style="{DynamicResource CaptionText}" Text="正在处理…" Margin="0,7,0,0"/>
+            </StackPanel>
+          </Border>
+
+          <TextBlock x:Name="Notice" Style="{DynamicResource BodyText}" Text="" Margin="0,14,0,0"/>
+        </StackPanel>
+      </ScrollViewer>
+    </TabItem>
+
+    <!-- ==================== 增强面板 ==================== -->
+    <TabItem AutomationProperties.Name="增强面板" Style="{DynamicResource NavItem}">
+      <TabItem.Header>
+        <StackPanel Orientation="Horizontal">
+          <TextBlock Text="&#xE713;" FontFamily="Segoe MDL2 Assets" FontSize="13" Width="24" VerticalAlignment="Center" Foreground="{DynamicResource TextSecondaryBrush}"/>
+          <TextBlock Text="增强面板" VerticalAlignment="Center"/>
+        </StackPanel>
+      </TabItem.Header>
+
+      <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Margin="30,26,30,26">
+          <TextBlock x:Name="PanelStatus" Text="增强面板已就绪" FontSize="24" FontWeight="SemiBold"/>
+          <TextBlock x:Name="PanelDetail" Style="{DynamicResource BodyText}" Text="在光标旁弹出彩色表情面板，随打随选" Margin="0,7,0,0"/>
+
+          <Border Style="{DynamicResource Card}" Margin="0,20,0,0">
+            <StackPanel>
+              <TextBlock Style="{DynamicResource SectionTitle}" Text="面板"/>
+              <WrapPanel Margin="0,12,0,0">
+                <Button x:Name="OpenPanelButton" Style="{DynamicResource AccentButton}" Content="打开面板" Margin="0,0,10,6" ToolTip="立即在光标旁打开表情面板"/>
+                <Button x:Name="PanelToggleButton" Content="启动本次会话" Margin="0,0,10,6" ToolTip="启动或退出本次会话的面板后台"/>
+                <Button x:Name="UpgradePanelButton" Content="升级面板组件" Margin="0,0,0,6" ToolTip="更新增强面板到最新版本"/>
+              </WrapPanel>
+            </StackPanel>
+          </Border>
+
+          <Border Style="{DynamicResource Card}" Margin="0,14,0,0">
+            <StackPanel>
+              <TextBlock Style="{DynamicResource SectionTitle}" Text="快捷与行为"/>
+
+              <Grid Margin="0,12,0,0">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel VerticalAlignment="Center">
+                  <TextBlock Text="登录时自动启动" FontWeight="SemiBold"/>
+                  <TextBlock Style="{DynamicResource CaptionText}" Text="登录 Windows 后面板在后台待命" Margin="0,3,0,0"/>
+                </StackPanel>
+                <ToggleButton x:Name="StartupToggle" AutomationProperties.Name="登录时自动启动" Grid.Column="1" Style="{DynamicResource SwitchToggle}" VerticalAlignment="Center"/>
+              </Grid>
+
+              <Border Height="1" Background="{DynamicResource BorderBrush}" Margin="0,14"/>
+
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel VerticalAlignment="Center">
+                  <TextBlock Text="Win + ." FontWeight="SemiBold"/>
+                  <TextBlock Style="{DynamicResource CaptionText}" Text="按下 Win + . 在光标旁打开面板" Margin="0,3,0,0"/>
+                </StackPanel>
+                <ToggleButton x:Name="PeriodToggle" AutomationProperties.Name="Win 加句号" Grid.Column="1" Style="{DynamicResource SwitchToggle}" VerticalAlignment="Center"/>
+              </Grid>
+
+              <Border Height="1" Background="{DynamicResource BorderBrush}" Margin="0,14"/>
+
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel VerticalAlignment="Center">
+                  <TextBlock Text="Win + ;" FontWeight="SemiBold"/>
+                  <TextBlock Style="{DynamicResource CaptionText}" Text="按下 Win + ; 在光标旁打开面板" Margin="0,3,0,0"/>
+                </StackPanel>
+                <ToggleButton x:Name="SemicolonToggle" AutomationProperties.Name="Win 加分号" Grid.Column="1" Style="{DynamicResource SwitchToggle}" VerticalAlignment="Center"/>
+              </Grid>
+
+              <Border Height="1" Background="{DynamicResource BorderBrush}" Margin="0,14"/>
+
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel VerticalAlignment="Center">
+                  <TextBlock Text="连续输入" FontWeight="SemiBold"/>
+                  <TextBlock Style="{DynamicResource CaptionText}" Text="选择表情后面板保持打开，可连续输入多个" Margin="0,3,0,0"/>
+                </StackPanel>
+                <ToggleButton x:Name="ContinuousToggle" AutomationProperties.Name="连续输入" Grid.Column="1" Style="{DynamicResource SwitchToggle}" VerticalAlignment="Center"/>
+              </Grid>
+            </StackPanel>
+          </Border>
+
+          <Button x:Name="ClearRecentButton" Content="清除最近使用" HorizontalAlignment="Left" Margin="0,16,0,0"/>
+        </StackPanel>
+      </ScrollViewer>
+    </TabItem>
+
+    <!-- ==================== 关于 ==================== -->
+    <TabItem AutomationProperties.Name="关于" Style="{DynamicResource NavItem}">
+      <TabItem.Header>
+        <StackPanel Orientation="Horizontal">
+          <TextBlock Text="&#xE946;" FontFamily="Segoe MDL2 Assets" FontSize="13" Width="24" VerticalAlignment="Center" Foreground="{DynamicResource TextSecondaryBrush}"/>
+          <TextBlock Text="关于" VerticalAlignment="Center"/>
+        </StackPanel>
+      </TabItem.Header>
+
+      <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Margin="30,26,30,26">
+          <TextBlock Text="关于" FontSize="24" FontWeight="SemiBold"/>
+
+          <Border Style="{DynamicResource Card}" Margin="0,20,0,0">
+            <StackPanel>
+              <TextBlock Style="{DynamicResource SectionTitle}" Text="外观"/>
+              <TextBlock Style="{DynamicResource CaptionText}" Text="选择应用界面的明暗主题" Margin="0,5,0,0"/>
+              <ComboBox x:Name="ThemeChoice" Width="200" HorizontalAlignment="Left" Margin="0,10,0,0" SelectedIndex="0">
+                <ComboBoxItem Content="跟随系统"/>
+                <ComboBoxItem Content="浅色"/>
+                <ComboBoxItem Content="深色"/>
+              </ComboBox>
+            </StackPanel>
+          </Border>
+
+          <Border Style="{DynamicResource Card}" Margin="0,14,0,0">
+            <StackPanel>
+              <TextBlock Style="{DynamicResource SectionTitle}" Text="状态"/>
+              <TextBlock x:Name="SystemInfo" Style="{DynamicResource BodyText}" Text="Windows 11 · 64 位" Margin="0,10,0,0"/>
+              <TextBlock x:Name="VersionInfo" Style="{DynamicResource BodyText}" Text="Apple Emoji Switcher 2.0.0" Margin="0,5,0,0"/>
+              <TextBlock x:Name="VerificationText" Style="{DynamicResource CaptionText}" Text="显示验证：尚未运行" Margin="0,10,0,0"/>
+              <TextBlock x:Name="CoverageText" Style="{DynamicResource CaptionText}" Text="字符覆盖：未知" Margin="0,5,0,0"/>
+            </StackPanel>
+          </Border>
+
+          <WrapPanel Margin="0,18,0,0">
+            <Button x:Name="LogButton" Content="查看日志" Margin="0,0,10,6"/>
+            <Button x:Name="CoverageButton" Content="字符覆盖详情" Margin="0,0,10,6"/>
+            <Button x:Name="ReportButton" Content="生成诊断报告" Margin="0,0,0,6"/>
+          </WrapPanel>
+        </StackPanel>
+      </ScrollViewer>
+    </TabItem>
+
+  </TabControl>
+</Window>

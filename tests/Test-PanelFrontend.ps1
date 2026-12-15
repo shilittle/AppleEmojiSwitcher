@@ -43,18 +43,23 @@ try {
     $installedPanelDir = Get-AesPanelLocalRoot
     New-Item -ItemType Directory -Path $installedPanelDir -Force | Out-Null
     New-Item -ItemType File -Path (Get-AesPanelInstalledControllerPath) -Force | Out-Null
-    $statusPath = Resolve-AesPanelControllerPath -PackageRoot $portableRoot -Command 'status'
-    Assert-Equal $statusPath (Get-AesPanelInstalledControllerPath) 'status prefers the installed controller'
-    Assert-Equal (Resolve-AesPanelControllerPath -PackageRoot $portableRoot -Command 'disable') (Get-AesPanelInstalledControllerPath) 'disable prefers installed controller'
-    Assert-Equal (Resolve-AesPanelControllerPath -PackageRoot $portableRoot -Command 'uninstall') (Get-AesPanelInstalledControllerPath) 'uninstall prefers installed controller'
+    foreach ($command in @('status', 'disable', 'uninstall', 'start', 'stop', 'startup-on', 'startup-off', 'upgrade', 'run', 'show')) {
+        Assert-Equal (Resolve-AesPanelControllerPath -PackageRoot $portableRoot -Command $command) (Join-Path $portableBin 'PanelController.exe') ($command + ' uses the current controller protocol')
+        Assert-Equal (Resolve-AesPanelControllerPath -Command $command) (Get-AesPanelInstalledControllerPath) ($command + ' can use the installed controller without a package')
+    }
     Remove-Item -LiteralPath (Get-AesPanelInstalledControllerPath) -Force
     Assert-Equal (Resolve-AesPanelControllerPath -PackageRoot $portableRoot -Command 'status') (Join-Path $portableBin 'PanelController.exe') 'status falls back to portable controller'
 
-    $successJson = '{"success":true,"command":"enable","state":"enabled","message":"扩展已启用","manualAcceptance":"pending","installed":true,"enabled":true,"injectedCount":2,"failureReason":""}'
+    $successJson = '{"success":true,"command":"enable","state":"enabled","message":"扩展已启用；仍需完成人工验收。","manualAcceptance":"pending","installed":true,"enabled":true,"running":true,"ready":true,"installedVersion":"2.0.0","runningVersion":"2.0.0","injectedCount":2,"failureReason":""}'
     $success = ConvertFrom-AesPanelJson -Command 'enable' -RawOutput $successJson -ProcessExitCode 0 -ControllerPath 'C:\临时 路径\PanelController.exe'
     Assert-True $success.Success 'success JSON is accepted'
     Assert-Equal $success.InjectedCount 2 'injected count is preserved'
-    Assert-Contains (Format-AesPanelResultMessage -Result $success) '仍需手工验收' 'manual acceptance remains visible'
+    Assert-Equal $success.InstalledVersion '2.0.0' 'installed version is preserved'
+    Assert-Equal $success.RunningVersion '2.0.0' 'running version is preserved'
+    Assert-True $success.Ready 'readiness is preserved'
+    $formatted = Format-AesPanelResultMessage -Result $success
+    Assert-Contains $formatted '运行中 2.0.0' 'the running version is visible'
+    Assert-True ($formatted -notmatch '验收') 'manual acceptance text is removed'
 
     $invalid = ConvertFrom-AesPanelJson -Command 'status' -RawOutput 'not-json' -ProcessExitCode 0
     Assert-True (-not $invalid.Success) 'invalid controller response must not report success'
@@ -89,8 +94,8 @@ try {
     Assert-Contains $cmdText 'DisableDelayedExpansion' 'launcher preserves non-ASCII argument handling'
     $panelText = [IO.File]::ReadAllText($panelPath)
     Assert-True ($panelText -notmatch 'PresentationFramework|python\.exe|Bootstrap\.ps1|Initialize-AesPowerShellModules') 'standalone panel module does not load WPF, Python, or font bootstrap'
-    $guiText = [IO.File]::ReadAllText((Join-Path $repoRoot 'AppleEmojiSwitcher.ps1'))
-    foreach ($needle in @('PanelEnableButton', 'PanelDisableButton', 'PanelStatusButton', 'Start-AesPanelUiAction', 'Update-AesPanelUiAction')) {
+    $guiText = [IO.File]::ReadAllText((Join-Path $repoRoot 'native\desktop\Manager.cs'))
+    foreach ($needle in @('"start"', '"stop"', '"startup-on"', '"startup-off"', '"upgrade"', 'panel.installedVersion', 'panel.runningVersion')) {
         Assert-Contains $guiText $needle ('GUI integration contains ' + $needle)
     }
 
@@ -106,5 +111,8 @@ try {
 finally {
     $script:AesPanelControllerInvoker = $oldInvoker
     if ($null -eq $oldLocalAppData) { Remove-Item Env:LOCALAPPDATA -ErrorAction SilentlyContinue } else { $env:LOCALAPPDATA = $oldLocalAppData }
-    if (Test-Path -LiteralPath $tempRoot) { Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue }
+    $tempParent = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($tempRoot))
+    if ($tempParent -eq [IO.Path]::GetTempPath().TrimEnd('\') -and (Test-Path -LiteralPath $tempRoot)) {
+        Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }

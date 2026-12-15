@@ -63,6 +63,20 @@ namespace AesPicker
             }
         }
 
+        internal static byte[] ReadPng(string dataRoot, string id)
+        {
+            if (!IsSafeId(id)) throw new ArgumentException("无效的表情编号。", "id");
+            lock (SyncRoot)
+            {
+                ZipArchive archive = GetArchiveLocked();
+                if (archive == null) return File.ReadAllBytes(Path.Combine(dataRoot, "images", id + ".png"));
+                string name = "images/" + id + ".png";
+                ZipArchiveEntry entry = archive.GetEntry(name);
+                if (entry == null) throw new InvalidDataException("缺少表情图片 " + id);
+                return ReadEntryLocked(entry, MaxImageBytes, name);
+            }
+        }
+
         internal static Image LoadImage(string dataRoot, string id)
         {
             if (!IsSafeId(id)) throw new ArgumentException("表情 ID 含有路径字符。", "id");

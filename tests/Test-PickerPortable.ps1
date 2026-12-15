@@ -75,6 +75,7 @@ function Wait-For {
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $controller = if ([string]::IsNullOrWhiteSpace($ControllerPath)) { Join-Path $repoRoot 'bin\PanelController.exe' } else { [IO.Path]::GetFullPath($ControllerPath) }
 $version = [IO.File]::ReadAllText((Join-Path $repoRoot 'VERSION')).Trim()
+$numericVersion = $version.Split('-')[0]
 $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('AES-PickerPortable-' + [Guid]::NewGuid().ToString('N'))
 $portableRoot = Join-Path $tempRoot 'download'
 $portableController = Join-Path $portableRoot ('AppleEmojiPanel-' + $version + '.exe')
@@ -84,6 +85,8 @@ $oldLocalAppData = $env:LOCALAPPDATA
 $oldMode = $env:AES_PICKER_TEST_MODE
 $oldRegistry = $env:AES_PICKER_TEST_REGISTRY_PATH
 $oldWait = $env:AES_PICKER_TEST_WAIT_MS
+$oldTemp = $env:TEMP
+$oldTmp = $env:TMP
 $harnessSource = Join-Path $tempRoot 'StartupToggleHarness.cs'
 $harness = Join-Path $portableRoot 'StartupToggleHarness.exe'
 $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -135,6 +138,8 @@ internal static class StartupToggleHarness
     $env:AES_PICKER_TEST_MODE = '1'
     $env:AES_PICKER_TEST_REGISTRY_PATH = $registryPath
     $env:AES_PICKER_TEST_WAIT_MS = '8000'
+    $env:TEMP = $tempRoot
+    $env:TMP = $tempRoot
 
     # Double-click behavior has no command-line arguments.  Start-Process is
     # hidden for the test host; the panel itself follows its existing show
@@ -143,7 +148,7 @@ internal static class StartupToggleHarness
     try {
         Assert-True (Wait-For -Condition {
             $bareStatus = Invoke-ControllerJson -Controller $portableController -Arguments @('status', '--json')
-            return $bareStatus.ExitCode -eq 0 -and [string]$bareStatus.Payload.state -eq 'running'
+            return $bareStatus.ExitCode -eq 0 -and $bareStatus.Payload.ready -and $bareStatus.Payload.runningVersion -eq $numericVersion
         }) 'bare renamed EXE did not start a ready panel'
         $bareDisable = Invoke-ControllerJson -Controller $portableController -Arguments @('disable', '--json')
         Assert-ControllerResult $bareDisable $true 'disable' 'bare renamed EXE stops through the normal lifecycle'
@@ -166,6 +171,8 @@ internal static class StartupToggleHarness
     Assert-ControllerResult $enabled $true 'enable' 'renamed embedded release installs and starts'
     Assert-True ([bool]$enabled.Payload.installed) 'enable reports installed'
     Assert-True ([bool]$enabled.Payload.enabled) 'enable reports enabled'
+    Assert-Equal $enabled.Payload.installedVersion $numericVersion 'enable reports the installed single-file version'
+    Assert-Equal $enabled.Payload.runningVersion $numericVersion 'enable reports the version that owns the session'
 
     $installedController = Join-Path $installedRoot 'PanelController.exe'
     Assert-True (Test-Path -LiteralPath $installedController -PathType Leaf) 'installed controller exists'
@@ -210,7 +217,7 @@ internal static class StartupToggleHarness
     'PASS picker portable: embedded resource, bare renamed EXE, legacy loose update, owned manifest and self cleanup.'
 }
 finally {
-    if (Test-Path -LiteralPath $portableController -PathType Leaf) {
+    if ($env:AES_PICKER_TEST_REGISTRY_PATH -eq $registryPath -and (Test-Path -LiteralPath $portableController -PathType Leaf)) {
         try { Invoke-ControllerJson -Controller $portableController -Arguments @('disable', '--json') | Out-Null } catch { }
     }
     try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($registryPath, $false) } catch { }
@@ -218,6 +225,8 @@ finally {
     if ($null -eq $oldMode) { Remove-Item Env:AES_PICKER_TEST_MODE -ErrorAction SilentlyContinue } else { $env:AES_PICKER_TEST_MODE = $oldMode }
     if ($null -eq $oldRegistry) { Remove-Item Env:AES_PICKER_TEST_REGISTRY_PATH -ErrorAction SilentlyContinue } else { $env:AES_PICKER_TEST_REGISTRY_PATH = $oldRegistry }
     if ($null -eq $oldWait) { Remove-Item Env:AES_PICKER_TEST_WAIT_MS -ErrorAction SilentlyContinue } else { $env:AES_PICKER_TEST_WAIT_MS = $oldWait }
+    $env:TEMP = $oldTemp
+    $env:TMP = $oldTmp
     $tempBase = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
     $tempFull = [IO.Path]::GetFullPath($tempRoot)
     if ($tempFull.StartsWith($tempBase, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $tempFull)) {

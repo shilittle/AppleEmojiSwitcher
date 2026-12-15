@@ -1,186 +1,212 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
-using System.Drawing;
-using System.Reflection;
-using System.Windows.Forms;
+using System.Linq;
+using System.Text;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using AppleEmoji;
+using AppleEmoji.UI;
 using AesPicker;
+using Shortcut = AesPicker.KeyboardInterceptor.Shortcut;
 
-namespace AesPicker.Tests
+internal static class UiTests
 {
-    /// <summary>Pure catalog and UTF-16 checks. The build host can compile this with the picker sources and call RunAll.</summary>
-    public static class PickerUiTests
+    static string output;
+    static void Check(bool value, string message) { if (!value) throw new InvalidOperationException(message); }
+    static void Flush(Window win)
     {
-        public static void RunAll()
-        {
-            Utf16SequenceIsLossless();
-            SearchUsesAndAcrossChineseEnglishAndCodePoints();
-            CategoriesNewestAndRecentWork();
-            PickerFormConstructsAndDisposesWithoutHook();
-            PickerLayoutAndArrowNavigationFollowVisibleRows();
-            RebuiltTilesKeepDpiScale();
-            KeyboardEditingAndPaginationWork();
-        }
+        win.UpdateLayout();
+        win.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(() => { }));
+    }
 
-        private static void Utf16SequenceIsLossless()
-        {
-            // Woman technologist plus VS16 exercises a surrogate pair, ZWJ, a second pair, and a variation selector.
-            string sequence = "\uD83D\uDC69\u200D\uD83D\uDCBB\uFE0F";
-            ushort[] units = NativeInput.ToUtf16Units(sequence);
-            Equal(sequence.Length, units.Length, "UTF-16 单元数量");
-            Equal((ushort)0xD83D, units[0], "首个高代理项");
-            Equal((ushort)0xDC69, units[1], "首个低代理项");
-            Equal((ushort)0x200D, units[2], "ZWJ");
-            Equal((ushort)0xFE0F, units[5], "VS16");
-            Equal(sequence, NativeInput.FromUtf16Units(units), "代理对/ZWJ/变体选择符往返");
-        }
+    static void Capture(Window win, string name, double scale = 1)
+    {
+        Flush(win);
+        var element = (FrameworkElement)win.Content;
+        var target = new RenderTargetBitmap((int)Math.Ceiling((element.ActualWidth + element.Margin.Left + element.Margin.Right) * scale),
+            (int)Math.Ceiling((element.ActualHeight + element.Margin.Top + element.Margin.Bottom) * scale), scale * 96, scale * 96, PixelFormats.Pbgra32);
+        target.Render(element);
+        Check(target.PixelWidth > 0 && target.PixelHeight > 0, "Empty render");
+        if (String.IsNullOrEmpty(output) || name == null) return;
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(target));
+        using (var f = File.Create(Path.Combine(output, name + ".png"))) encoder.Save(f);
+    }
 
-        private static void SearchUsesAndAcrossChineseEnglishAndCodePoints()
-        {
-            Catalog catalog = SampleCatalog();
-            Equal(1, catalog.Search("女 technologist", "全部", null).Count, "中英文多个词 AND");
-            Equal(1, catalog.Search("U+1F469 1F4BB", "全部", null).Count, "U+ 码位 AND");
-            Equal(0, catalog.Search("女 飞机", "全部", null).Count, "不相交关键词应为空");
-            Equal(0, catalog.Search("女 airplane", "全部", null).Count, "不同条目不能拼接满足 AND");
-        }
+    static void AssertVisible(Window w, string name)
+    {
+        var c = (FrameworkElement)w.FindName(name);
+        Check(c.IsVisible && c.ActualWidth > 0 && c.ActualHeight > 0, name + " invisible");
+        c.BringIntoView();
+        Flush(w);
+        var point = c.TranslatePoint(new Point(), (UIElement)w.Content);
+        var host = (FrameworkElement)w.Content;
+        Check(point.X >= -1 && point.Y >= -1 && point.X + c.ActualWidth <= host.ActualWidth + 1 &&
+            point.Y + c.ActualHeight <= host.ActualHeight + 1, name + " out of frame " + point);
+    }
 
-        private static void CategoriesNewestAndRecentWork()
-        {
-            Catalog catalog = SampleCatalog();
-            Equal("17.0", catalog.LatestVersion, "最新版本");
-            Equal(2, catalog.Search("", "最新", null).Count, "最新分类");
-            Equal(1, catalog.Search("", "人物", null).Count, "中文分组");
-            IList<CatalogEntry> recent = catalog.Search("", "最近", new string[] { "plane", "woman-tech" });
-            Equal(2, recent.Count, "最近分类数");
-            Equal("plane", recent[0].Id, "最近顺序");
-        }
+    static void MainWindow()
+    {
+        var w = Desktop.LoadWindow("Main");
+        var manager = new Manager(w);
+        w.ShowActivated = false;
+        w.ShowInTaskbar = false;
+        w.WindowStartupLocation = WindowStartupLocation.Manual;
+        w.Left = -12000;
+        w.Show();
+        Desktop.ApplyTheme(new Preferences { Theme = 1 });
+        var state = new FontState { Status = "Installed", VerificationPassed = true, BackupValid = true,
+            CanRestore = true, InstallationMode = "Built", DisplayStatus = "passed", Build = 22631 };
+        manager.ShowState(state);
+        Capture(w, "main-2.0.0", 1.5);
+        AssertVisible(w, "PrimaryButton");
+        Check(((Button)w.FindName("PrimaryButton")).Content.ToString().Contains("Windows"), "Restore missing");
+        Check(!((Button)w.FindName("RestartButton")).IsVisible, "Unnecessary restart");
+        Check(Preview.Parse("👩🏽‍💻 🇨🇳 ❤️ #️⃣").Count == 4, "Preview split a compound sequence");
+        ((TextBox)w.FindName("SampleInput")).Text = "👩🏽‍💻 🇨🇳 ❤️ #️⃣";
+        Check(((ItemsControl)w.FindName("InputSamples")).Items.Count == 4, "Custom images missing");
+        var tabs = (TabControl)w.Content;
+        w.Width = w.MinWidth;
+        w.Height = w.MinHeight;
+        manager.ShowState(new FontState { Status = "PendingRestore", CanCancel = true, RestartRequired = true, BackupValid = true });
+        ((TextBlock)w.FindName("Notice")).Text = new string('测', 300);
+        Flush(w);
+        AssertVisible(w, "RestartButton");
+        AssertVisible(w, "PrimaryButton");
+        manager.ShowState(new FontState { Status = "NoTrustedOriginalBackup", NeedsConfirmation = true, CanApply = true });
+        Check(((Button)w.FindName("PrimaryButton")).IsEnabled, "Confirmation flow blocked");
+        Desktop.ApplyTheme(new Preferences { Theme = 2 });
+        foreach (var scale in new double[] { 1, 1.25, 1.5, 2 }) Capture(w, scale == 1 ? "main-dark" : null, scale);
+        tabs.SelectedIndex = 1;
+        Flush(w);
+        AssertVisible(w, "OpenPanelButton");
+        AssertVisible(w, "ClearRecentButton");
+        Capture(w, "main-settings");
+        tabs.SelectedIndex = 2;
+        Flush(w);
+        AssertVisible(w, "ThemeChoice");
+        AssertVisible(w, "ReportButton");
+        Capture(w, "main-details");
+        w.Close();
+        Console.WriteLine("PASS WPF desktop: default/minimum, installed/pending/no-backup, navigation, themes, preview sequences");
+    }
 
-        private static Catalog SampleCatalog()
-        {
-            return Catalog.FromLines(new string[] {
-                "woman-tech\t\uD83D\uDC69\u200D\uD83D\uDCBB\uFE0F\t女程序员\twoman technologist\t人物\t17.0\t女 技术 程序员 developer\tapple",
-                "plane\t\u2708\uFE0F\t飞机\tairplane\t旅行\t16.0\t飞行 travel\tnoto",
-                "face\t\uD83E\uDEE9\t黑眼圈脸\tface with bags under eyes\t笑脸\t17.0\t脸 tired\tapple"
-            });
-        }
+    static double P95(List<double> samples)
+    {
+        samples.Sort();
+        return samples[(int)Math.Ceiling(samples.Count * .95) - 1];
+    }
 
-        private static void RebuiltTilesKeepDpiScale()
+    static void Panel()
+    {
+        int held = 0;
+        int dot = KeyboardInterceptor.OemMask(0xBE), semi = KeyboardInterceptor.OemMask(0xBA);
+        Check(dot == 1 && semi == 2 && KeyboardInterceptor.OemMask(0x41) == 0, "Shortcut mask");
+        Check(KeyboardInterceptor.HandleShortcut(ref held, dot, true, false) == Shortcut.Pass, "Plain punctuation blocked");
+        Check(KeyboardInterceptor.HandleShortcut(ref held, dot, true, true) == Shortcut.Show, "Shortcut missed");
+        Check(KeyboardInterceptor.HandleShortcut(ref held, dot, true, false) == Shortcut.Suppress, "Leaked repeat after Win up");
+        Check(KeyboardInterceptor.HandleShortcut(ref held, semi, true, true) == Shortcut.Suppress, "Double invocation");
+        Check(KeyboardInterceptor.HandleShortcut(ref held, dot, false, false) == Shortcut.Suppress && held == semi, "Key up");
+        Check(KeyboardInterceptor.HandleShortcut(ref held, semi, false, false) == Shortcut.Suppress && held == 0, "Keys held");
+        Check(KeyboardInterceptor.HandleShortcut(ref held, semi, true, true) == Shortcut.Show, "Semicolon missed");
+        var w = Desktop.LoadWindow("Picker");
+        var catalog = Catalog.Load(null);
+        var picker = new Picker(w, catalog, null);
+        Desktop.ApplyTheme(new Preferences { Theme = 1 });
+        Check(picker.Model.DecodeCount == 0, "Decoded images on background start");
+        Check(catalog.Entries.Count == 3963, "catalog");
+        Check(catalog.Search("U+1F469 1F4BB", "全部", null).Count > 0, "AND codepoints");
+        Check(catalog.Search("女 technologist", "全部", null).Count > 0, "AND mixed");
+        Check(catalog.Search("裂开", "最新", null)[0].Id == "1FAEB", "latest");
+        Check(catalog.Search("👍", "全部", null)[0].Sequence == "👍", "literal");
+        Check(catalog.Search("U+1F602", "全部", null)[0].Id == "1F602", "codepoint priority");
+        foreach (var entry in catalog.Entries)
+            Check(NativeInput.FromUtf16Units(NativeInput.ToUtf16Units(entry.Sequence)) == entry.Sequence, "Unicode changed");
+        w.ShowActivated = false;
+        w.Left = -12000;
+        w.Show();
+        picker.Rebuild();
+        Flush(w);
+        int count = picker.Model.DecodeCount;
+        Check(count > 0 && count < 240, "Initial preview count " + count);
+        Capture(w, "panel-2.0.0", 1.5);
+        AssertVisible(w, "CopyButton");
+        AssertVisible(w, "Results");
+        AssertVisible(w, "Search");
+        var keep = (System.Windows.Controls.Primitives.ToggleButton)w.FindName("KeepOpenToggle");
+        keep.IsChecked = true;
+        Check(Preferences.Load().Continuous, "Continuous input did not persist");
+        keep.IsChecked = false;
+        Check(!Preferences.Load().Continuous, "Continuous input was not turned off");
+        var variants = picker.Model.Variants(catalog.Search("👍", "全部", null)[0]);
+        Check(variants.Count == 6, "Skin variants missing");
+        var item = variants[3];
+        picker.Model.Choose(item);
+        picker.Model.Inserted(item);
+        picker.Model.Favorite(item);
+        var second = catalog.Entries[0];
+        picker.Model.Inserted(second);
+        var saved = new Selection(catalog, null);
+        Check(saved.Find("", "收藏")[0] == item, "favorite not persisted");
+        Check(saved.Find("", "全部").Contains(item) && !saved.Find("", "全部").Contains(variants[0]), "preference missing");
+        saved.Inserted(item);
+        picker.SetCategory("最近");
+        picker.Model.ReloadRecent();
+        picker.Rebuild();
+        Check(picker.Cells[0].Entry == item, "recent list stale");
+        picker.SetCategory("全部");
+        picker.Search.Text = "xyz_no_hit";
+        Flush(w);
+        Check(picker.Cells.Count == 0 && ((FrameworkElement)w.FindName("EmptyState")).IsVisible, "empty search");
+        Desktop.ApplyTheme(new Preferences { Theme = 2 });
+        Capture(w, "panel-empty");
+        picker.Search.Text = "笑";
+        foreach (var scale in new double[] { 1, 1.25, 1.5, 2 }) Capture(w, scale == 1 ? "panel-dark" : null, scale);
+        picker.Search.Clear();
+        Flush(w);
+        picker.Select(8, true);
+        Check(picker.Cells[8].Selected, "selection");
+        var open = new List<double>();
+        var query = new List<double>();
+        string[] searches = { "笑", "cat", "heart", "🇨🇳", "1F602", "快乐", "职业", "dog", "皮肤", "" };
+        for (int i = 0; i < 30; i++)
         {
-            BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
-            foreach (float scale in new float[] { 1.25F, 1.5F, 2F })
-            {
-                using (PickerForm form = new PickerForm(SampleCatalog(), Path.GetTempPath(), null))
-                {
-                    ((NotifyIcon)typeof(PickerForm).GetField("_tray", flags).GetValue(form)).Visible = false;
-                    form.CreateControl();
-                    form.Scale(new SizeF(scale, scale));
-                    FlowLayoutPanel grid = (FlowLayoutPanel)typeof(PickerForm).GetField("_grid", flags).GetValue(form);
-                    Size scaledSize = grid.Controls[0].Size;
-                    typeof(PickerForm).GetMethod("RebuildGrid", flags).Invoke(form, null);
-                    Equal(scaledSize, grid.Controls[0].Size, "缩放后搜索重建保留表情尺寸");
-                }
-            }
+            picker.Hide();
+            var sw = Stopwatch.StartNew();
+            picker.Show();
+            Flush(w);
+            open.Add(sw.Elapsed.TotalMilliseconds);
+            sw.Restart();
+            picker.Search.Text = searches[i % searches.Length];
+            Flush(w);
+            query.Add(sw.Elapsed.TotalMilliseconds);
         }
+        Console.WriteLine("WPF picker 30 samples: open P95={0:F1} ms search P95={1:F1} ms initial decodes={2} cache={3}",
+            P95(open), P95(query), count, picker.Model.ImageCount);
+        Check(P95(open) <= 150 && P95(query) <= 100 && picker.Model.ImageCount <= 192, "Performance threshold");
+        picker.Hide();
+        w.Close();
+        PickerAssets.Dispose();
+        Console.WriteLine("PASS picker UI, 3963 sequences, recents, favorites, skin tones, search, virtualization");
+    }
 
-        private static void KeyboardEditingAndPaginationWork()
+    [STAThread]
+    static int Main(string[] args)
+    {
+        Console.OutputEncoding = Encoding.UTF8;
+        var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        try
         {
-            List<string> rows = new List<string>();
-            for (int i = 0; i < 260; i++) rows.Add("item" + i + "\tA\t测试\ttest entry\t人物\t18.0\tkeyword\tapple");
-            BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
-            using (PickerForm form = new PickerForm(Catalog.FromLines(rows), Path.GetTempPath(), null))
-            {
-                ((NotifyIcon)typeof(PickerForm).GetField("_tray", flags).GetValue(form)).Visible = false;
-                form.StartPosition = FormStartPosition.Manual;
-                form.Location = new Point(-20000, -20000);
-                form.Show();
-                TextBox search = (TextBox)typeof(PickerForm).GetField("_search", flags).GetValue(form);
-                MethodInfo keyDown = typeof(PickerForm).GetMethod("PickerKeyDown", flags);
-                FieldInfo page = typeof(PickerForm).GetField("_page", flags);
-                FieldInfo selected = typeof(PickerForm).GetField("_selectedIndex", flags);
-                search.Text = "test";
-                search.Focus();
-                search.Select(0, 2);
-                KeyEventArgs copy = new KeyEventArgs(Keys.Control | Keys.C);
-                keyDown.Invoke(form, new object[] { form, copy });
-                Equal(false, copy.SuppressKeyPress, "保留搜索文本复制");
-                KeyEventArgs right = new KeyEventArgs(Keys.Right);
-                keyDown.Invoke(form, new object[] { form, right });
-                Equal(false, right.SuppressKeyPress, "保留搜索光标移动");
-                keyDown.Invoke(form, new object[] { form, new KeyEventArgs(Keys.Down) });
-                Equal(false, search.Focused, "方向键进入网格");
-                keyDown.Invoke(form, new object[] { form, new KeyEventArgs(Keys.PageDown) });
-                Equal(1, (int)page.GetValue(form), "PageDown 翻页");
-                keyDown.Invoke(form, new object[] { form, new KeyEventArgs(Keys.PageUp) });
-                Equal(0, (int)page.GetValue(form), "PageUp 翻页");
-                selected.SetValue(form, 239);
-                keyDown.Invoke(form, new object[] { form, new KeyEventArgs(Keys.Right) });
-                Equal(1, (int)page.GetValue(form), "页末向右跨页");
-                keyDown.Invoke(form, new object[] { form, new KeyEventArgs(Keys.Left) });
-                Equal(0, (int)page.GetValue(form), "页首向左跨页");
-                Equal(239, (int)selected.GetValue(form), "返回上一页末项");
-            }
+            if (args.Length > 1) { output = args[1]; Directory.CreateDirectory(output); }
+            if (args[0] == "desktop") MainWindow(); else Panel();
+            return 0;
         }
-
-        private static void PickerFormConstructsAndDisposesWithoutHook()
-        {
-            PickerForm form = null;
-            try
-            {
-                form = new PickerForm(SampleCatalog(), Path.GetTempPath(), null);
-                form.CreateControl();
-            }
-            finally
-            {
-                if (form != null) form.Dispose();
-            }
-        }
-
-        private static void Equal<T>(T expected, T actual, string name)
-        {
-            if (!Object.Equals(expected, actual)) throw new InvalidOperationException(name + "：期望 " + expected + "，实际 " + actual);
-        }
-
-        private static void PickerLayoutAndArrowNavigationFollowVisibleRows()
-        {
-            List<string> rows = new List<string>();
-            for (int i = 0; i < 30; i++) rows.Add("item" + i + "\tA\t测试条目\ttest entry\t人物\t18.0\tkeyword\tapple");
-            BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
-            using (PickerForm form = new PickerForm(Catalog.FromLines(rows), Path.GetTempPath(), null))
-            {
-                NotifyIcon tray = (NotifyIcon)typeof(PickerForm).GetField("_tray", flags).GetValue(form);
-                try
-                {
-                    tray.Visible = false;
-                    form.StartPosition = FormStartPosition.Manual;
-                    form.Location = new Point(-20000, -20000);
-                    form.ShowInTaskbar = false;
-                    form.Show();
-                    foreach (int width in new int[] { 610, 640, 710, 790 })
-                    {
-                        form.Size = new Size(width, 420);
-                        typeof(PickerForm).GetMethod("RebuildGrid", flags).Invoke(form, null);
-                        form.PerformLayout();
-                        Application.DoEvents();
-                        FlowLayoutPanel grid = (FlowLayoutPanel)typeof(PickerForm).GetField("_grid", flags).GetValue(form);
-                        Control first = grid.Controls[0];
-                        typeof(PickerForm).GetMethod("PickerKeyDown", flags).Invoke(form, new object[] { form, new KeyEventArgs(Keys.Down) });
-                        int selected = (int)typeof(PickerForm).GetField("_selectedIndex", flags).GetValue(form);
-                        Control below = grid.Controls[selected];
-                        Equal(first.Left, below.Left, "下方向键保持同一列");
-                        if (below.Top <= first.Top) throw new InvalidOperationException("下方向键未移到下一行");
-                        foreach (string field in new string[] { "_copy", "_native", "_previousPage", "_nextPage", "_details" })
-                        {
-                            Control control = (Control)typeof(PickerForm).GetField(field, flags).GetValue(form);
-                            Rectangle bounds = form.RectangleToClient(control.RectangleToScreen(control.ClientRectangle));
-                            if (!form.ClientRectangle.Contains(bounds)) throw new InvalidOperationException("最小窗口裁切控件：" + field);
-                        }
-                        Label details = (Label)typeof(PickerForm).GetField("_details", flags).GetValue(form);
-                        if (details.Width < grid.Width - 10 || String.IsNullOrEmpty(details.AccessibleDescription))
-                            throw new InvalidOperationException("选中项详情没有完整行或可访问描述");
-                    }
-                }
-                finally { tray.Dispose(); form.Hide(); }
-            }
-        }
+        catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        finally { app.Shutdown(); }
     }
 }

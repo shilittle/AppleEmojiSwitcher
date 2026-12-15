@@ -98,6 +98,18 @@ try {
         Assert-Offline (-not [IO.File]::Exists((Join-Path $resources.CacheRoot 'font\AppleColorEmoji-Windows.ttf'))) 'Bundled TTF was copied to a redundant cache.'
         $again = Initialize-AesResources -PackageRoot $actualPackage -CacheRoot $resources.CacheRoot
         Assert-Offline ($again.Python -eq $resources.Python) 'Runtime reuse failed.'
+        foreach ($damage in @('missing','changed')) {
+            $entry = $lock.unicode[0]
+            $dataPath = Join-Path $resources.UnicodeDir $entry.filename
+            if ($damage -eq 'missing') { [IO.File]::Delete($dataPath) }
+            else {
+                $bytes = [IO.File]::ReadAllBytes($dataPath)
+                $bytes[0] = $bytes[0] -bxor 1
+                [IO.File]::WriteAllBytes($dataPath, $bytes)
+            }
+            $again = Initialize-AesResources -PackageRoot $actualPackage -CacheRoot $resources.CacheRoot
+            Assert-Offline (Test-AesArtifact -Path $dataPath -Sha256 $entry.sha256 -Size $entry.size) "Unicode repair failed: $damage"
+        }
         Assert-Offline ($script:downloadCalls -eq 0) 'Full bootstrap attempted a download.'
         Write-Output 'PASS real offline payload: fresh runtime, pinned imports, GUI/CLI font, Unicode and cache reuse; zero download calls.'
     }

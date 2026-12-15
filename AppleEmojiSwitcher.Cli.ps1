@@ -5,7 +5,7 @@ param(
     [ValidateSet('Install', 'Restore', 'Cancel')]
     [string]$ElevatedAction,
     [string]$RunId,
-    [string]$DataRoot,
+    [string]$ReceiptId,
     [string]$FontPath,
     [switch]$AllowNoOriginalBackup,
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -55,9 +55,7 @@ function Get-AesCliDataRoot {
 function Assert-AesCliNoReparsePoint {
     param([Parameter(Mandatory = $true)][string]$Path)
 
-    # The elevated worker writes only a short result and a log under the
-    # caller's LocalAppData.  Existing junctions or symlinks in that chain
-    # would otherwise let a low-integrity caller redirect those writes.
+    # Caller logs stay within the CLI data directory.
     $current = [IO.Path]::GetFullPath($Path)
     while (-not [string]::IsNullOrWhiteSpace($current)) {
         if ([IO.File]::Exists($current) -or [IO.Directory]::Exists($current)) {
@@ -96,11 +94,8 @@ function Initialize-AesCliDirectories {
     Assert-AesCliNoReparsePoint -Path $script:AesCliDataRoot
     [IO.Directory]::CreateDirectory($script:AesCliDataRoot) | Out-Null
     Assert-AesCliNoReparsePoint -Path $script:AesCliDataRoot
-    foreach ($name in @('logs', 'runs')) {
-        $child = Assert-AesCliDirectChildPath -Parent $script:AesCliDataRoot -Path (Join-Path $script:AesCliDataRoot $name) -Label $name
-        [IO.Directory]::CreateDirectory($child) | Out-Null
-        Assert-AesCliDirectChildPath -Parent $script:AesCliDataRoot -Path $child -Label $name | Out-Null
-    }
+    $logs = Assert-AesCliDirectChildPath -Parent $script:AesCliDataRoot -Path (Join-Path $script:AesCliDataRoot 'logs') -Label 'logs'
+    [IO.Directory]::CreateDirectory($logs) | Out-Null
 }
 
 function Get-AesCliLogPath {
@@ -155,23 +150,17 @@ function Get-AesCliSystemState {
     return $result[$result.Count - 1]
 }
 
-function Test-AesCliAdministrator {
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
-    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-}
-
 function Test-AesCliPendingState {
     param($State)
-    $status = [string](Get-AesCliValue -InputObject $State -Name 'Status')
-    return ($status -match '(?i)pending|reboot|restart') -or [bool](Get-AesCliValue -InputObject $State -Name 'RestartRequired' $false)
+    $policy = Get-AesOperationPolicy $State -Cli
+    return ($policy.Pending -or (-not $policy.Finalizing -and -not $policy.RetryCancel -and [bool](Get-AesCliValue $State 'RestartRequired' $false)))
 }
 
 function Get-AesCliStateExitCode {
     param($State)
     if (Test-AesCliPendingState -State $State) { return 3010 }
     $status = [string](Get-AesCliValue -InputObject $State -Name 'Status')
-    if ($status -match '(?i)failed|denied|unsupported|error|drift|corrupt|interrupted|notapplied|confirmationrequired') { return 1 }
+    if ($status -eq 'Cancelling' -or $status -match '(?i)failed|denied|unsupported|error|drift|corrupt|interrupted|notapplied|confirmationrequired') { return 1 }
     return 0
 }
 
@@ -183,6 +172,9 @@ function Get-AesCliStateLabel {
         '^OriginalWithBackup$' { return '原生字体（已保存备份）' }
         '^PendingInstall$' { return '待重启替换' }
         '^PendingRestore$' { return '待重启恢复' }
+        '^Finalizing$' { return '正在收尾' }
+        '^Cancelling$' { return '需要重试取消' }
+        '^VerificationFailed$' { return '文件或权限核验未通过' }
         '^Installed$' { return '已安装替换字体' }
         '^Cancelled$' { return '已取消待重启操作' }
         '^NoPendingOperation$' { return '没有待重启操作' }
@@ -205,12 +197,7 @@ function Test-AesCliBackupValid {
 
 function Get-AesCliNoBackupWarning {
     param($State)
-
-    $status = [string](Get-AesCliValue -InputObject $State -Name 'Status' '')
-    if ($status -in @('Original', 'OriginalWithBackup')) {
-        return '当前尚无有效原始备份。安装时会先尝试创建可信的 Windows 原始字体备份；如果仍无法创建，将跳过原始字体备份继续替换。继续后可能无法通过本程序恢复到 Windows 原始字体。'
-    }
-    return '当前系统 Emoji 字体已被修改或无法确认原始状态，将跳过原始字体备份。继续后可能无法通过本程序恢复到 Windows 原始字体。'
+    return (Get-AesOperationPolicy $State -Cli).Warning
 }
 
 function Get-AesCliBackupDisplay {
@@ -297,6 +284,9 @@ function Get-AesCliInstallDecision {
     param($State)
     $status = [string](Get-AesCliValue -InputObject $State -Name 'Status')
     $mode = [string](Get-AesCliValue -InputObject $State -Name 'InstallationMode' 'Unknown')
+    $policy = Get-AesOperationPolicy $State -Cli
+    if ($policy.Finalizing) { return @{ Kind = 'Blocked'; Message = '上次字体操作正在收尾，请稍后重试。' } }
+    if ($policy.RetryCancel) { return @{ Kind = 'Blocked'; Message = '上次取消尚未完成，请先重试取消。' } }
     if (Test-AesCliPendingState -State $State) {
         if ($mode -eq 'Pinned') { return @{ Kind = 'AlreadyPending'; Message = '极简苹果字体已安排，重启后生效；不会重复排队或下载。' } }
         return @{ Kind = 'AlreadyPending'; Message = '当前已有本工具待重启操作。请先重启，或先取消后恢复原生字体并重启，再切换模式；不会下载或重复排队。' }
@@ -309,15 +299,8 @@ function Get-AesCliInstallDecision {
         if (-not (Test-AesCliBackupValid -State $State)) { return @{ Kind = 'AlreadyInstalled'; Message = '当前已安装完整模式字体，但没有有效的 Windows 原始字体备份，无法由本程序恢复原生字体；不会重复下载或排队。' } }
         return @{ Kind = 'AlreadyInstalled'; Message = '当前已安装完整模式字体。请先执行 restore 并重启，再安装极简模式；不会下载或重复排队。' }
     }
-    if ($status -in @('Original', 'OriginalWithBackup', 'Cancelled', 'NoPendingOperation', 'ExternalDrift', 'NoTrustedOriginalBackup', 'BackupSkipped', 'BackupCorrupt', 'MissingOriginalBackup')) {
-        $backupValid = Test-AesCliBackupValid -State $State
-        $warning = ''
-        if (-not $backupValid) {
-            $warning = Get-AesCliNoBackupWarning -State $State
-        } elseif ($status -eq 'ExternalDrift') {
-            $warning = '当前系统 Emoji 字体存在外部改动。继续将替换当前字体，并保留已有的有效 Windows 原始备份。'
-        }
-        return @{ Kind = 'Eligible'; Message = ''; Warning = $warning; NeedsConfirmation = (-not $backupValid); BackupValid = $backupValid }
+    if ($policy.CanApply) {
+        return @{ Kind = 'Eligible'; Message = ''; Warning = $policy.Warning; NeedsConfirmation = $policy.NeedsConfirmation }
     }
     return @{ Kind = 'Blocked'; Message = ('当前状态“{0}”不适合安排替换：{1}' -f $status, [string](Get-AesCliValue $State 'Reason' '请先处理状态后再试。')) }
 }
@@ -344,6 +327,8 @@ function Get-AesCliMutationFailure {
     param($CoreResult)
     foreach ($item in @($CoreResult)) {
         $status = [string](Get-AesCliValue $item 'Status' '')
+        if ($status -eq 'Finalizing') { return '上次字体操作正在收尾，请稍后重试。' }
+        if ($status -eq 'Cancelling') { return '取消尚未完成，请重试取消。' }
         if ($status -match '(?i)failed|denied|unsupported|error|drift|corrupt|interrupted|confirmationrequired') {
             $reason = [string](Get-AesCliValue $item 'Reason' '')
             if ([string]::IsNullOrWhiteSpace($reason)) { $reason = '系统事务返回失败状态。' }
@@ -376,7 +361,7 @@ function Invoke-AesCliMutationCore {
         [string]$FontPath,
         [switch]$AllowNoOriginalBackup
     )
-    if (-not (Test-AesCliAdministrator)) { throw '系统变更必须在管理员进程中执行。' }
+    if (-not (Test-AesAdministrator)) { throw '系统变更必须在管理员进程中执行。' }
     Import-AesCliTransaction
     $coreResult = $null
     switch ($Action) {
@@ -400,168 +385,16 @@ function Invoke-AesCliMutationCore {
     return @{ ExitCode = $exitCode; Message = (Get-AesCliMutationMessage -Action $Action -State $state); State = $state }
 }
 
-function Test-AesCliRunId {
-    param([string]$Value)
-    return (-not [string]::IsNullOrWhiteSpace($Value)) -and ($Value -match '^[a-fA-F0-9]{32}$')
-}
-
-function Assert-AesCliChildDataRoot {
-    param([Parameter(Mandatory = $true)][string]$RequestedRoot)
-    $expected = Get-AesCliDataRoot
-    $actual = [IO.Path]::GetFullPath($RequestedRoot)
-    if (-not $actual.Equals($expected, [StringComparison]::OrdinalIgnoreCase)) {
-        throw '管理员子进程拒绝了不属于当前用户 CLI 数据目录的结果路径。'
-    }
-    Assert-AesCliNoReparsePoint -Path $actual
-    return $expected
-}
-
-function Get-AesCliResultPath {
-    param([Parameter(Mandatory = $true)][string]$Root, [Parameter(Mandatory = $true)][string]$Id)
-    if (-not (Test-AesCliRunId $Id)) { throw '管理员结果请求编号无效。' }
-    $rootFull = [IO.Path]::GetFullPath($Root)
-    Assert-AesCliNoReparsePoint -Path $rootFull
-    $runRoot = Assert-AesCliDirectChildPath -Parent $rootFull -Path (Join-Path $rootFull 'runs') -Label 'runs'
-    $result = [IO.Path]::GetFullPath((Join-Path $runRoot ($Id.ToLowerInvariant() + '.json')))
-    Assert-AesCliDirectChildPath -Parent $runRoot -Path $result -Label 'result file' | Out-Null
-    return $result
-}
-
-function Write-AesCliRunResult {
-    param(
-        [Parameter(Mandatory = $true)][string]$Root,
-        [Parameter(Mandatory = $true)][string]$Id,
-        [Parameter(Mandatory = $true)][string]$Action,
-        [Parameter(Mandatory = $true)][int]$ExitCode,
-        [Parameter(Mandatory = $true)][string]$Message,
-        $State
-    )
-    $path = Get-AesCliResultPath -Root $Root -Id $Id
-    [IO.Directory]::CreateDirectory((Split-Path -Parent $path)) | Out-Null
-    $payload = [ordered]@{ runId = $Id.ToLowerInvariant(); action = $Action; exitCode = $ExitCode; message = $Message; timestampUtc = [DateTime]::UtcNow.ToString('o'); state = $State }
-    $temporary = $path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
-    try {
-        $runRoot = Split-Path -Parent $path
-        Assert-AesCliDirectChildPath -Parent $runRoot -Path $path -Label 'result file' | Out-Null
-        Assert-AesCliDirectChildPath -Parent $runRoot -Path $temporary -Label 'temporary result file' | Out-Null
-        [IO.File]::WriteAllText($temporary, ($payload | ConvertTo-Json -Depth 10), (New-Object System.Text.UTF8Encoding($false)))
-        if (Test-Path -LiteralPath $path -PathType Leaf) { [IO.File]::Replace($temporary, $path, $null) }
-        else { [IO.File]::Move($temporary, $path) }
-    }
-    finally {
-        if (Test-Path -LiteralPath $temporary -PathType Leaf) { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
-    }
-    return $path
-}
-
-function Read-AesCliRunResult {
-    param(
-        [Parameter(Mandatory = $true)][string]$Root,
-        [Parameter(Mandatory = $true)][string]$Id,
-        [Parameter(Mandatory = $true)][string]$Action,
-        [Parameter(Mandatory = $true)][DateTime]$StartedUtc,
-        [Parameter(Mandatory = $true)][int]$ProcessExitCode
-    )
-    $path = Get-AesCliResultPath -Root $Root -Id $Id
-    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw '管理员子进程未写入本次操作结果。' }
-    try { $result = [IO.File]::ReadAllText($path, (New-Object System.Text.UTF8Encoding($false))) | ConvertFrom-Json -ErrorAction Stop }
-    catch { throw '管理员子进程结果文件无效。' }
-    if ([string](Get-AesCliValue $result 'runId' '') -ne $Id.ToLowerInvariant()) { throw '管理员子进程结果编号不匹配。' }
-    if ([string](Get-AesCliValue $result 'action' '') -ne $Action) { throw '管理员子进程结果操作不匹配。' }
-    $childExit = Get-AesCliValue $result 'exitCode' $null
-    if ($null -eq $childExit -or [int]$childExit -ne $ProcessExitCode) { throw '管理员子进程退出码与结果不一致。' }
-    $stamp = [DateTime]::MinValue
-    if (-not [DateTime]::TryParse([string](Get-AesCliValue $result 'timestampUtc' ''), [ref]$stamp) -or $stamp.ToUniversalTime() -lt $StartedUtc.ToUniversalTime()) { throw '管理员子进程结果不是本次操作生成的。' }
-    return $result
-}
-
 function Get-AesCliElevationArguments {
     param(
         [Parameter(Mandatory = $true)][string]$Action,
-        [Parameter(Mandatory = $true)][string]$Id,
-        [Parameter(Mandatory = $true)][string]$Root,
         [string]$FontPath,
         [switch]$AllowNoOriginalBackup
     )
-    $values = New-Object System.Collections.Generic.List[string]
-    foreach ($value in @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script:AesCliScriptPath, '-Command', 'Elevated', '-ElevatedAction', $Action, '-RunId', $Id, '-DataRoot', $Root)) { $values.Add([string]$value) }
-    if ($Action -eq 'Install') {
-        if ([string]::IsNullOrWhiteSpace($FontPath)) { throw '极简安装缺少字体路径。' }
-        $values.Add('-FontPath')
-        $values.Add($FontPath)
-    }
-    if ($AllowNoOriginalBackup) { $values.Add('-AllowNoOriginalBackup') }
-    return @($values.ToArray())
-}
-
-function Get-AesCliUacDeniedResult {
-    return @{ ExitCode = 1223; Message = '已取消管理员授权，未修改系统字体。'; State = $null }
-}
-
-function Start-AesCliElevatedMutation {
-    param(
-        [Parameter(Mandatory = $true)][ValidateSet('Install', 'Restore', 'Cancel')][string]$Action,
-        [string]$FontPath,
-        [switch]$AllowNoOriginalBackup
-    )
-    Initialize-AesCliDirectories
-    $id = [guid]::NewGuid().ToString('N')
-    $resultPath = Get-AesCliResultPath -Root $script:AesCliDataRoot -Id $id
-    if (Test-Path -LiteralPath $resultPath -PathType Leaf) { Remove-Item -LiteralPath $resultPath -Force -ErrorAction Stop }
-    $powershell = Get-AesPowerShellPath
-    $arguments = Get-AesCliElevationArguments -Action $Action -Id $id -Root $script:AesCliDataRoot -FontPath $FontPath -AllowNoOriginalBackup:$AllowNoOriginalBackup
-    $argumentText = (($arguments | ForEach-Object { ConvertTo-AesCommandLineArgument -Value $_ }) -join ' ')
-    $info = New-Object System.Diagnostics.ProcessStartInfo
-    $info.FileName = $powershell
-    $info.Arguments = $argumentText
-    $info.WorkingDirectory = $script:AesCliPackageRoot
-    $info.UseShellExecute = $true
-    $info.Verb = 'runas'
-    $info.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
-    $started = [DateTime]::UtcNow
-    $process = $null
-    try {
-        try { $process = [Diagnostics.Process]::Start($info) }
-        catch [ComponentModel.Win32Exception] {
-            if ($_.Exception.NativeErrorCode -eq 1223) { return (Get-AesCliUacDeniedResult) }
-            throw
-        }
-        if ($null -eq $process) { throw '管理员子进程未启动。' }
-        $process.WaitForExit()
-        $result = Read-AesCliRunResult -Root $script:AesCliDataRoot -Id $id -Action $Action -StartedUtc $started -ProcessExitCode $process.ExitCode
-        return @{ ExitCode = [int](Get-AesCliValue $result 'exitCode'); Message = [string](Get-AesCliValue $result 'message'); State = Get-AesCliValue $result 'state' }
-    }
-    finally {
-        if ($null -ne $process) { $process.Dispose() }
-    }
-}
-
-function Invoke-AesCliElevatedEntry {
-    param(
-        [Parameter(Mandatory = $true)][ValidateSet('Install', 'Restore', 'Cancel')][string]$Action,
-        [Parameter(Mandatory = $true)][string]$Id,
-        [Parameter(Mandatory = $true)][string]$RequestedRoot,
-        [string]$FontPath,
-        [switch]$AllowNoOriginalBackup
-    )
-    $root = Assert-AesCliChildDataRoot -RequestedRoot $RequestedRoot
-    if (-not (Test-AesCliRunId $Id)) { throw '管理员子进程请求编号无效。' }
-    $script:AesCliDataRoot = $root
-    Initialize-AesCliDirectories
-    $script:AesCliLogPath = Join-Path (Join-Path $root 'logs') ($Id.ToLowerInvariant() + '-' + $Action.ToLowerInvariant() + '-elevated.log')
-    $outcome = $null
-    try {
-        Write-AesCliLog -Message ('管理员子进程开始：' + $Action)
-        $outcome = Invoke-AesCliMutationCore -Action $Action -FontPath $FontPath -AllowNoOriginalBackup:$AllowNoOriginalBackup
-    }
-    catch {
-        $outcome = @{ ExitCode = 1; Message = $_.Exception.Message; State = $null }
-        Write-AesCliLog -Message $_.Exception.Message -Level 'ERROR'
-    }
-    $code = [int](Get-AesCliValue $outcome 'ExitCode' 1)
-    $message = [string](Get-AesCliValue $outcome 'Message' '管理员子进程未返回说明。')
-    Write-AesCliRunResult -Root $root -Id $Id -Action $Action -ExitCode $code -Message $message -State (Get-AesCliValue $outcome 'State') | Out-Null
-    return $code
+    $values = @('-Command', 'Elevated', '-ElevatedAction', $Action)
+    if ($Action -eq 'Install') { $values += @('-FontPath', $FontPath) }
+    if ($AllowNoOriginalBackup) { $values += '-AllowNoOriginalBackup' }
+    return $values
 }
 
 function Invoke-AesCliMutation {
@@ -570,11 +403,15 @@ function Invoke-AesCliMutation {
         [string]$FontPath,
         [switch]$AllowNoOriginalBackup
     )
-    if (Test-AesCliAdministrator) {
+    if (Test-AesAdministrator) {
         return (Invoke-AesCliMutationCore -Action $Action -FontPath $FontPath -AllowNoOriginalBackup:$AllowNoOriginalBackup)
     }
     Write-AesCliInfo '等待系统变更所需的管理员授权。'
-    return (Start-AesCliElevatedMutation -Action $Action -FontPath $FontPath -AllowNoOriginalBackup:$AllowNoOriginalBackup)
+    $arguments = Get-AesCliElevationArguments -Action $Action -FontPath $FontPath -AllowNoOriginalBackup:$AllowNoOriginalBackup
+    $outcome = Invoke-AesElevationReceipt -ScriptPath $script:AesCliScriptPath -Arguments $arguments -Action $Action -RunId ([guid]::NewGuid().ToString('N'))
+    $detail = Get-AesProperty $outcome 'Detail'
+    if ($detail) { Write-AesCliLog -Message $detail -Level ERROR }
+    return $outcome
 }
 
 function Read-AesCliNoBackupConsent {
@@ -640,10 +477,16 @@ function Invoke-AesCliRestore {
     $state = Get-AesCliSystemState
     Show-AesCliState -State $state
     Assert-AesCliSupportedState -State $state
+    $policy = Get-AesOperationPolicy $state -Cli
+    if ($policy.Finalizing) { Write-AesCliError '上次字体操作正在收尾，请稍后重试。'; return 1 }
+    if ($policy.RetryCancel) { Write-AesCliError '上次取消尚未完成，请先重试取消。'; return 1 }
+    if (Test-AesCliPendingState $state) { Write-AesCliInfo '已有字体操作等待重启。'; return 3010 }
+    if ($state.Status -in @('Original', 'OriginalWithBackup')) { Write-AesCliInfo '当前使用 Windows 原生 Emoji 字体。'; return 0 }
     if (-not (Test-AesCliBackupValid -State $state)) {
         Write-AesCliError '没有有效的 Windows 原始字体备份，无法由本程序恢复原生字体。请先取得可信备份；本次未修改系统字体。'
         return 1
     }
+    if (-not $policy.CanRestore) { Write-AesCliError '当前字体状态无法安排恢复。'; return 1 }
     $outcome = Invoke-AesCliMutation -Action 'Restore'
     $message = [string](Get-AesCliValue $outcome 'Message' '')
     if ([int](Get-AesCliValue $outcome 'ExitCode' 1) -eq 1) { Write-AesCliError $message } else { Write-AesCliInfo $message }
@@ -651,6 +494,11 @@ function Invoke-AesCliRestore {
 }
 
 function Invoke-AesCliCancel {
+    $state = Get-AesCliSystemState
+    Assert-AesCliSupportedState $state
+    $policy = Get-AesOperationPolicy $state -Cli
+    if ($policy.Finalizing) { Write-AesCliError '上次字体操作正在收尾，请稍后重试。'; return 1 }
+    # An explicit cancel also lets the transaction layer clean up its orphaned boot entries.
     $outcome = Invoke-AesCliMutation -Action 'Cancel'
     $message = [string](Get-AesCliValue $outcome 'Message' '')
     if ([int](Get-AesCliValue $outcome 'ExitCode' 1) -eq 1) { Write-AesCliError $message } else { Write-AesCliInfo $message }
@@ -667,6 +515,8 @@ function Get-AesCliVerifyMessage {
     param($Verification, $State)
     if (Test-AesCliPendingState -State $State) { return '当前有待重启操作；重启后才能确认最终字体文件。' }
     $status = [string](Get-AesCliValue -InputObject $State -Name 'Status' '')
+    if ($status -eq 'Finalizing') { return '上次字体操作正在收尾，完成后即可核验。' }
+    if ($status -eq 'Cancelling') { return '上次取消尚未完成，请先重试取消。' }
     if ($status -eq 'ExternalDrift') {
         if (Test-AesCliBackupValid -State $State) {
             return '检测到外部字体改动，但原始备份有效；verify 只读核验文件、备份和权限，不会修改状态。请保留诊断输出。'
@@ -687,15 +537,12 @@ function Get-AesCliVerifyMessage {
 
 function Invoke-AesCliVerify {
     Import-AesCliTransaction
-    $state = Get-AesCliSystemState
-    $verification = @(Verify-AesInstallation)
-    if ($verification.Count -eq 0) { throw '安装核验模块未返回结果。' }
-    $result = $verification[$verification.Count - 1]
-    $message = Get-AesCliVerifyMessage -Verification $result -State $state
-    if ([bool](Get-AesCliValue $result 'VerificationPassed' $false)) { Write-AesCliInfo $message } else { Write-AesCliWarning $message }
+    $state = Verify-AesInstallation
+    $message = Get-AesCliVerifyMessage -Verification $state -State $state
+    if ($state.VerificationPassed) { Write-AesCliInfo $message } else { Write-AesCliWarning $message }
     Show-AesCliState -State $state
     if (Test-AesCliPendingState -State $state) { return 3010 }
-    if (-not [bool](Get-AesCliValue $result 'VerificationPassed' $false)) { return 1 }
+    if (-not $state.VerificationPassed) { return 1 }
     return 0
 }
 
@@ -816,9 +663,12 @@ if ($MyInvocation.InvocationName -ne '.') {
         $script:AesCliAllowNoOriginalBackup = [bool]$AllowNoOriginalBackup -or [bool]$cliOptions.AllowNoOriginalBackup
         Initialize-AesCliRuntime
         if ($Command -eq 'Elevated') {
-            $exitCode = Invoke-AesCliElevatedEntry -Action $ElevatedAction -Id $RunId -RequestedRoot $DataRoot -FontPath $FontPath -AllowNoOriginalBackup:$script:AesCliAllowNoOriginalBackup
+            $exitCode = Invoke-AesReceiptWorker -Action $ElevatedAction -RunId $RunId -ReceiptId $ReceiptId -Mutation {
+                Invoke-AesCliMutationCore -Action $ElevatedAction -FontPath $FontPath -AllowNoOriginalBackup:$script:AesCliAllowNoOriginalBackup
+            }
         }
         else {
+            if ($ReceiptId -or $RunId -or $ElevatedAction -or $FontPath) { throw '内部变更参数只能用于管理员子进程。' }
             $script:AesCliDataRoot = Get-AesCliDataRoot
             Initialize-AesCliDirectories
             $script:AesCliLogPath = Get-AesCliLogPath -Action $Command
